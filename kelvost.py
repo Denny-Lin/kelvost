@@ -2082,8 +2082,10 @@ def kv_reach(search, mount, version):
         for name in names:
             if name.endswith("/"):
                 folders.append(folder + name)
-            else:
+            elif len(keys) < MOST_KEYS:
                 keys.append(folder + name)
+            else:
+                search.server.cut = True
     keys = sorted(set(keys))
     uses = [
         (word, mount + (folder if version == 2 else ""), some)
@@ -2457,6 +2459,8 @@ def main(argv=None):
     # The token is never an argument, because others could see it in the list of processes.
     token = os.environ.get("VAULT_TOKEN") or os.environ.get("BAO_TOKEN")
     if not token:
+        if not sys.stdin.isatty():
+            raise Failure("there is no token. Put it into the environment variable VAULT_TOKEN.")
         try:
             token = getpass.getpass("Token: ")
         except EOFError:
@@ -2480,6 +2484,7 @@ def _run():
             stream.reconfigure(errors="backslashreplace")
     try:
         main()
+        sys.stdout.flush()
     except Failure as error:
         sys.exit("kelvost: " + "\n".join(map(clean, str(error).split("\n"))))
     except KeyboardInterrupt:

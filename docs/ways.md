@@ -49,7 +49,8 @@ Be aware of this:
 
 - If the server has an audit log, it records all requests except the first one, for the version.
   `kelvost` does not hide.
-- A run can send many requests, about one for each policy, user, role and folder that the token can see.
+- A run can send many requests, about one for each policy and folder that the token can
+  see, two or three for each user and role, and one for every 100 names of secrets.
   It stops after 2000 lists, 2000 reads and 5000 names of secrets, and says so.
 - Almost every request costs a use of a token with limited uses. `kelvost` stops with such a token unless
   you add `--spend-uses`, but it takes one use to find out. A token with a single use is gone then.

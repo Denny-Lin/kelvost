@@ -29,7 +29,8 @@ Test only on systems that you own or are allowed to test.
 `python3 lab/check.py BINARY` starts throwaway servers from a `vault` or `bao` binary, carries out
 every way that `kelvost` reports, and tries to break in wherever it says "no". It needs PostgreSQL,
 see [lab.yml](.github/workflows/lab.yml), which runs it on GitHub. "WRONG" in the log marks each
-answer that does not hold. The run itself always looks green.
+answer that does not hold. The run itself always looks green, so it is good only if every job ends
+with `=== … cases, 0 wrong`.
 
 ## Contributor License Agreement
 

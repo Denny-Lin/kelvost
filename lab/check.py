@@ -286,7 +286,8 @@ def check_secrets(lab, token, report):
             problems.append(f"{mount}{name}: reported {can}, reading gives {status}")
         if can is None and status == 200:
             engine = [one for one in report["secrets"] if one["path"] == mount]
-            if not engine or engine[0].get("all_names"):
+            shown = in_report(report, f"{mount}{middle}{name}", "read")
+            if not engine or engine[0].get("all_names") or not shown:
                 problems.append(f"{mount}{name}: readable but not reported")
     for engine in report["secrets"]:
         for use in engine.get("uses", ()):
@@ -414,7 +415,8 @@ def try_case(binary, base, number, case, facts):
                 fine = operation in ("read", "list") or path in (
                     "sys/capabilities-self", "sys/wrapping/lookup",
                 )  # fmt: skip
-                if not fine or re.search(r"/creds/|secret-id|kv/data/|export|/issue/", path):
+                value = r"/creds/|secret-id|kv/data/|export|/issue/" + ("" if operation == "list" else "|legacy/")
+                if not fine or re.search(value, path):
                     bad(f"it sent {operation} {path}")
         if case.fails:
             if done.returncode != 1 or not re.search(case.fails, done.stderr):
@@ -434,6 +436,8 @@ def try_case(binary, base, number, case, facts):
         if case.data.get("num_uses"):
             token = case.token(lab)
         text = run_kelvost(lab, token, *case.options)
+        if text.returncode:
+            bad(f"without --json it stopped: {text.stderr[-1000:]}")
         out("    " + text.stdout.strip().replace("\n", "\n    ") + text.stderr)
         if control["answer"] != want:
             bad(f"expected {want}")
@@ -565,6 +569,8 @@ def main():
     part = int(os.environ.get("PART", 0))
     if part and not wanted:
         chosen = chosen[part - 1 :: 2]
+    if not chosen:
+        sys.exit("none of these cases is for this server")
     if wanted:
         print("only some cases, and no comparison of the rights")
     with concurrent.futures.ThreadPoolExecutor(4) as pool:

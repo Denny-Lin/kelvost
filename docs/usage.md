@@ -17,7 +17,7 @@ It is never an option, because other users of the computer could then see it.
 | Option | What it does |
 |---|---|
 | `--ca-cert FILE` | trusts the certificates in this file |
-| `-k` | accepts any certificate. Then anybody in between can read the token, so use it only in a test network |
+| `-k`, `--insecure` | accepts any certificate. Then anybody in between can read the token, so use it only in a test network |
 | `--spend-uses` | goes on with a token that can be used only a few more times, or that may not look itself up, so that nothing tells if it has a limit. Almost every request costs one use, and the server revokes the token after the last one |
 | `--json` | prints the result as JSON |
 
@@ -38,7 +38,10 @@ engines these are the names of the secrets, never their values. If the token may
 everything, or if a rule allows more than the names tell, the rules stand there too.
 
 The program ends with 0 if it could give an answer, whatever the answer is, with 1 if not (also if the
-address cannot be used), and with 2 if the options are wrong.
+address cannot be used), with 2 if the options are wrong, and with 130
+after Ctrl+C.
+
+`kelvost` connects directly and does not use the proxy from `HTTPS_PROXY`.
 
 ## JSON
 
