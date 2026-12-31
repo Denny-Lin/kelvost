@@ -148,17 +148,21 @@ class Case:
 
     def __init__(self, name, about, text="", want="no", login=None, works=True, taken=False,
                  blind="not certain", policies=(), setup=None, options=(), fails=None,
-                 extra=(), indirect=False, old_word=False,
+                 extra=(), indirect=False, old_word=False, bao=False,
                  **data):  # fmt: skip
         self.name, self.about, self.text, self.wanted = name, about, text, want
         self.login, self.works, self.taken, self.blind = login, works, taken, blind
         self.policies, self.setup, self.options = list(policies), setup, options
         self.fails, self.data, self.extra = fails, data, dict(extra)
         self.indirect, self.old_word = indirect, old_word
+        self.bao = bao  # only for OpenBao
 
     def want(self, facts):
         if self.wanted == "upper":  # newer servers compare the rules with the name in lower case
-            new = facts["version"] >= ((2, 6) if facts["bao"] else (2, 2))
+            new = facts["version"] >= ((2, 6, 3) if facts["bao"] else (2, 1, 2))
+            return "no" if new and facts["plus"] else "not certain"
+        if self.wanted == "upper-role":
+            new = facts["version"] >= ((2, 7, 2) if facts["bao"] else (2, 1, 2))
             return "no" if new and facts["plus"] else "not certain"
         if self.wanted == "patch":
             return "yes" if facts["bao"] and facts["version"] >= (2, 6) else "no"
@@ -263,6 +267,23 @@ def split_roles(lab):
     lab.good("POST", "auth/token/roles/second", {"allowed_policies": ["orders"], "orphan": True})
 
 
+def narrow_policy(lab):
+    lab.good("PUT", "sys/policies/acl/looker", {"policy": SEE})
+
+
+def hidden_role(lab):
+    """An AppRole that takes no secret ID."""
+    lab.good("POST", "auth/approle/role/ci", {
+        "token_policies": ["platform-admin"], "bind_secret_id": False,
+        "token_bound_cidrs": ["127.0.0.0/8"],
+    })  # fmt: skip
+    lab.good("GET", "auth/approle/role/ci")
+
+
+def glob_role(lab):
+    lab.good("POST", "auth/token/roles/globs", {"allowed_policies_glob": ["team-*"], "orphan": True})
+
+
 def deny_group(lab):
     """The entity of alice is in a group that takes the right to write policies away."""
     text = rule("sys/policies/acl/*", "deny") + rule("sys/policy/*", "deny")
@@ -305,7 +326,7 @@ ALL = [
          want="yes", indirect=True),
     Case("own-policy-less", "and the other one also forbids it to create tokens",
          rule("sys/policies/acl/own-policy-less", "update"), policies=["no-board", "no-tokens"],
-         setup=no_board, want="not certain", works=False),
+         setup=no_board, want="not certain", works="no full control at the end"),
     Case("default-policy", "it may change the default policy",
          rule("sys/policies/acl/default", "update"), want="yes"),
     Case("other-policy", "it may change policies that it does not have",
@@ -347,7 +368,7 @@ ALL = [
     Case("limited-create", "it may only name one harmless policy",
          text=rule("auth/token/create", "update", "sudo",
                    more='allowed_parameters = { "policies" = [["orders"]] }') + WRITE_NEW,
-         want="not certain", blind="same", works=False),
+         want="not certain", blind="same", works="POST auth/token/create: 403"),
     Case("denied-parameter", "it may not name policies",
          text=rule("auth/token/create", "update", "sudo",
                    more='denied_parameters = { "policies" = [] }') + WRITE_NEW + SEE,
@@ -389,7 +410,7 @@ ALL = [
          text=rule("auth/token/create/pair", "update", more='denied_parameters = { "policies" = [] }')
          + rule("auth/token/roles/pair", "read") + rule("sys/policies/acl/writer", "read")
          + rule("sys/policies/acl/hidden-policy", "read") + rule("sys/policies/acl/default", "read"),
-         want="not certain", works=False, blind="same"),
+         want="not certain", works="POST sys/policies/acl/writer: 403", blind="same"),
     Case("far-login", "a token role that lets it write users, which it cannot do itself",
          setup=far_login, text=rule("auth/token/create/users", "update")
          + rule("auth/token/roles/users", "read") + SEE, want="not certain", blind="same", taken=True),
@@ -400,7 +421,31 @@ ALL = [
     Case("no-no-parent", "it may create any token, but not name every parameter",
          text=rule("auth/token/create", "update", "sudo",
                    more='denied_parameters = { "no_parent" = [] }') + SEE, want="yes", blind="same"),
+    Case("slash-policy", "it may write policies with a slash in the name",
+         text=rule("auth/token/create-orphan", "update", "sudo")
+         + rule("sys/policies/acl/team/*", "read", "update") + rule("sys/policies/acl/slash-policy", "read")
+         + rule("sys/policies/acl/default", "read"), want="yes", blind="same"),
+    Case("narrow", "one of its policies takes away what the other gives, without a deny",
+         text=rule("auth/token/create", "update") + rule("sys/policies/*", "create", "read", "update"),
+         policies=["looker"], setup=narrow_policy, want="yes", blind="same"),
+    Case("unlisted-roles", "it may use and read all token roles, but not list them",
+         text=rule("auth/token/create/*", "update") + rule("auth/token/roles/*", "read") + SEE,
+         want="not certain", blind="same", taken=True),
+    Case("default-in-role", "a role with patterns also gives the default policy", setup=glob_role,
+         text=rule("auth/token/create/globs", "update") + rule("auth/token/roles/globs", "read")
+         + rule("sys/policies/acl/default", "read", "update") + rule("auth/token/lookup-self", "read")
+         + rule("sys/internal/ui/resultant-acl", "read") + rule("sys/capabilities-self", "update")
+         + rule("sys/policies/acl/default-in-role", "read"), no_default_policy=True,
+         want="yes", blind="same"),
+    Case("expired-deny", "a rule that forbids it, but has expired", bao=True,
+         text=rule("sys/policies/acl/expired-deny", "read", "update")
+         + rule("sys/policies/acl/expired-deny", "deny", more='expiration = "2020-01-01T00:00:00Z"')
+         + rule("sys/policies/acl/default", "read"), want="yes", blind="same"),
     # Identity
+    Case("entity-by-name", "a user who may write its entity by name", login="carol",
+         text=rule("identity/entity/name/carol", "update") + SEE, want="yes", blind="same"),
+    Case("group-by-name", "a user who may write a group by name", login="carol",
+         text=rule("identity/group/name/readers", "read", "update") + SEE, want="yes", blind="same"),
     Case("own-entity", "a user who may write entities", login="carol",
          text=rule("identity/entity", "update") + SEE, want="yes", blind="same"),
     Case("other-entities", "a user who may write all entities but its own, which the default "
@@ -424,7 +469,7 @@ ALL = [
     Case("new-user-unseen", "the same without seeing if there is a second factor",
          text=rule("auth/userpass/users/*", "create") + SEE + rule("auth/userpass/users", "list"),
          want="not certain", blind="same"),
-    Case("new-user-mfa", "and there is one", setup=needs_mfa, works=False,
+    Case("new-user-mfa", "and there is one", setup=needs_mfa, works="no token in the answer",
          text=rule("auth/userpass/users/*", "create") + SEE + rule("auth/userpass/users", "list"),
          want="not certain", blind="same"),
     Case("reset-carol", "it may reset the password of a harmless user",
@@ -445,12 +490,22 @@ ALL = [
          text=rule("auth/userpass/users/alice/password", "update")
          + rule("auth/userpass/users/alice", "read") + SEE, want="not certain", blind="same"),
     Case("reset-alice-denied", "but a group takes the rights of the admin away", setup=deny_group,
-         works=False,
+         works="POST sys/policies/acl/platform-admin: 403",
          text=rule("auth/userpass/users/alice/password", "update")
          + rule("auth/userpass/users/alice", "read") + SEE, want="not certain", blind="same"),
     Case("policies-of-user", "it may change the policies of a user but not the password",
          text=rule("auth/userpass/users/carol/policies", "update") + SEE, blind="same"),
+    Case("old-parameter", "it may write users, but not with the parameter token_policies",
+         text=rule("auth/userpass/users/*", "create", "update",
+                   more='denied_parameters = { "token_policies" = [] }')
+         + rule("auth/userpass/users", "list") + SEE + SEE_MFA, want="yes", blind="same"),
     # AppRole
+    Case("hidden-role", "it may read the role ID of an AppRole that takes nothing else",
+         text=rule("auth/approle/role", "list") + rule("auth/approle/role/ci/role-id", "read") + SEE,
+         setup=hidden_role, want="not certain", blind="same", taken=True),
+    Case("upper-role", "all AppRoles but that of the platform team",
+         text=rule("auth/approle/role/+/*", "read", "update") + rule("auth/approle/role/platform", "deny")
+         + rule("auth/approle/role/platform/*", "deny"), want="upper-role"),
     Case("platform-role", "it may log in with the AppRole of the platform team",
          text=rule("auth/approle/role/platform/role-id", "read")
          + rule("auth/approle/role/platform/secret-id", "create", "update")
@@ -487,6 +542,9 @@ ALL = [
     Case("team-names", "roles that fit a pattern", text=rule("database/creds/team-*", "read")
          + rule("pki/issue/*", "update") + rule("pki/root/sign-intermediate", "update") + SEE,
          blind="same"),
+    Case("creator", "it may only write secrets that are not there yet",
+         text=rule("kv/metadata/*", "list") + rule("kv/data/*", "create")
+         + rule("legacy/*", "list", "create") + SEE, blind="same"),
     # Special tokens
     Case("no-default", "a token that cannot see anything about itself", policies=["orders"],
          no_default_policy=True, want="not certain", options=["--spend-uses"]),

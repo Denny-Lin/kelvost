@@ -10,15 +10,18 @@ the server and never asks for the value of a secret.
 
 import argparse
 import collections
+import datetime
 import errno
 import functools
 import getpass
 import http.client
+import itertools
 import json
 import os
 import re
 import ssl
 import sys
+import time
 import urllib.parse
 
 WRITES = ("create", "update", "patch")
@@ -26,6 +29,12 @@ NOT_ASSIGNABLE = {"root", "response-wrapping", "control-group", "default-ceiling
 MOST_LISTS = 2000  # folders and other lists that it asks for in total
 MOST_READS = 2000  # policies, roles and users that it reads in total
 MOST_KEYS = 5000  # secrets that it looks at
+# What the default policy lets every token do. These rules take away nothing that matters.
+ABOUT_ITSELF = (
+    "auth/token/lookup-self", "auth/token/renew-self", "auth/token/revoke-self", "sys/capabilities-self",
+    "sys/internal/", "sys/renew", "sys/leases/", "sys/wrapping/", "sys/tools/",
+    "sys/control-group/request", "identity/oidc/provider/",
+)  # fmt: skip
 FILL = ("new", "kelvost")  # names for something that does not exist yet
 
 SPELLING = "the server compares the name with the rules before it changes it to lower case"
@@ -60,7 +69,7 @@ class Server:
         try:
             self.port = parts.port or (443 if self.secure else 80)
         except ValueError:
-            raise Failure("the port in the address is not a number") from None
+            raise Failure("the port in the address is not valid") from None
         self.name = parts.netloc.rpartition("@")[2]
         self.base = parts.path.rstrip("/")
         self.base = self.base[:-3] if self.base.endswith("/v1") else self.base
@@ -84,7 +93,8 @@ class Server:
         self.uses = None  # how often the token can still be used, None for no limit
         self.failed = {}  # paths that the server answered with an error
         self.sure_lists = False  # whether the server never shortens a list without saying so
-        self.lowers = None  # whether it changes names to lower case before it checks the rules
+        # Whether it changes names to lower case before it checks the rules, also those of AppRoles.
+        self.lowers = self.lowers_roles = False
         self.patches = False  # whether a policy can be changed with "patch"
         self.cut = False  # it stopped asking because of a limit of its own
 
@@ -137,6 +147,10 @@ class Server:
                     return True
         return False
 
+    def compares_lower(self, path):
+        kind = next((kind for mount, kind in self.logins.items() if path.startswith("auth/" + mount)), "")
+        return self.lowers_roles if kind == "approle" else self.lowers
+
     def lower_folders(self):
         """Folders whose names the server changes to lower case."""
         yield from ("sys/policies/acl/", "sys/policy/")
@@ -187,6 +201,11 @@ class Server:
                 self.link = None
                 # The server may close a connection that was open for a while. A token with
                 # limited uses may have lost one already.
+                if isinstance(error, ssl.SSLError) and "WRONG_VERSION" in str(error):
+                    raise Failure(
+                        f"{self.name} does not speak https. If it is a test server without it, write "
+                        "http:// in front of the address."
+                    ) from None
                 if fresh or attempt == 2 or self.uses is not None:
                     raise Failure(f"no answer from {self.name}: {error or 'closed'}") from None
         self.sent += 1
@@ -620,6 +639,21 @@ OLD_POLICIES = {
 }
 
 
+def expired(when):
+    """Whether a rule of OpenBao with this expiration no longer counts."""
+    try:
+        if re.fullmatch(r"\d+", str(when)):
+            left = int(when) - time.time()
+        else:
+            text = re.sub(r"\.\d+", "", str(when)).upper().replace("Z", "+00:00")
+            left = datetime.datetime.fromisoformat(text).timestamp() - time.time()
+    except (ValueError, OverflowError):
+        raise Unreadable(f"the time {when}") from None
+    if abs(left) < 24 * 3600:
+        raise Unreadable(f"a rule that ends about now, at {when}")  # the clocks may differ
+    return left < 0
+
+
 def rights_of(text, entity=None):
     """The rights in the text of a policy, and the patterns with a name that is not known."""
     rights = Rights()
@@ -647,6 +681,8 @@ def rights_of(text, entity=None):
             if block.get("control_group") or block.get("mfa_methods"):
                 extra = "somebody else approves it"
             if block.get("expiration"):
+                if expired(block["expiration"]):
+                    continue  # the server leaves it out
                 extra = f"it is not later than {block['expiration']}"
             rule = Rule(
                 caps,
@@ -660,7 +696,8 @@ def rights_of(text, entity=None):
             path = path[1:] if path.startswith("/") else path
             filled = TEMPLATE.sub(lambda m: (entity or {}).get(m[1], m[0]), path)
             if TEMPLATE.search(filled):
-                unknown.append((TEMPLATE.sub("+", filled), rule))
+                # The name may hold anything, also a slash.
+                unknown.append((filled[: TEMPLATE.search(filled).start()] + "*", rule))
             else:
                 rights.add(filled, rule)
     return rights, unknown
@@ -790,7 +827,7 @@ class Choice:
         if self.fixed is not None or self.allowed is not None:
             exact = self.fixed if self.fixed is not None else self.allowed
             return [tuple(name) for name in sorted(exact)] + [tokens(glob, True) for glob in self.globs]
-        return [(("+",),)]
+        return [(("*",),)]
 
 
 # base: "clean" for a token of its own, "entity" if the policies of the entity count for it too, and
@@ -856,7 +893,7 @@ class Search:
         elif rule is None or cap not in rule.caps:
             return False
         conditions = []
-        if not holder.own and self.server.lowers and holder.rights.upper_denies(path):
+        if not holder.own and self.server.compares_lower(path) and holder.rights.upper_denies(path):
             conditions.append("no rule with another spelling or a name from the login forbids it")
         elif not certain and not holder.own:
             conditions.append("no rule with another spelling or a name from the login forbids it")
@@ -899,7 +936,7 @@ class Search:
         The rules tell them apart, but the server then changes the name to lower case. Newer servers do
         that first, so such a rule never fits there.
         """
-        if self.server.lowers:
+        if self.server.compares_lower(path):
             return
         parts = path.split("/")
         for start in self.server.lower_folders():
@@ -1174,6 +1211,8 @@ class Search:
             if not bare:
                 continue
             data = self.look(f"{folder}/{role}")
+            if data is False and role in FILL and not listed[1]:
+                self.doubt("it can use token roles, but not see which there are")
             if data is False or (role not in listed[0] and listed[1]):
                 continue
             if data is None:
@@ -1189,7 +1228,7 @@ class Search:
             denied = data.get("disallowed_policies") or []
             denied_globs = data.get("disallowed_policies_glob") or []
             conditions = list(bare[1]) + limits_of(data)
-            if not data.get("token_no_default_policy") and allowed:
+            if not data.get("token_no_default_policy") and (allowed or globs):
                 allowed = allowed + ["default"]
             if allowed or globs:
                 choice = Choice(allowed=set(allowed), globs=globs, denied=denied + denied_globs)
@@ -1322,13 +1361,38 @@ class Search:
             return None
         return conditions
 
+    @functools.lru_cache(maxsize=None)
     def forbidden(self, holder):
-        """Whether anything is forbidden to a token, that it might have without some policy."""
-        return bool(
+        """Whether a token might have more rights without some of its policies."""
+        rules = holder.rights.rules
+        if (
             isinstance(holder, Several)
             or not holder.rights.complete
             or holder.rights.vague
-            or any(rule.denies for rule in holder.rights.rules.values())
+            or any(rule.denies for rule in rules.values())
+        ):
+            return True
+        if len(holder.policies) < 2:
+            return False
+        # A more exact rule takes away what a wider one gives, and so do limits on the same path.
+        strong = {*WRITES, "sudo"}
+        found = [
+            (pattern, tokens(pattern), rule) for pattern, rule in rules.items()
+            if any(meet(tokens(pattern), tokens(top), "x") for top in ("sys/*", "auth/*", "identity/*"))
+            and not pattern.startswith(ABOUT_ITSELF)
+        ]  # fmt: skip
+        if any(
+            rule.caps & strong
+            and (rule.allowed or rule.denied or rule.required or rule.wrap or rule.extra)
+            for _, _, rule in found
+        ):
+            return True
+        wide = [one for one in found if one[2].caps & strong and (one[0].endswith("*") or is_plus(one[0]))]
+        return any(
+            (rule.caps ^ other.caps) & strong and meet(tokens_, more, "x")
+            for pattern, tokens_, rule in wide
+            for name, more, other in found
+            if name != pattern
         )
 
     def joins(self, name, mount):
@@ -1456,7 +1520,15 @@ class Search:
         path = f"{mount}role/{role}"
         info = self.look(path)
         if info is False and role in FILL and not listed[1]:
-            if self.can(holder, ("update", path + "/secret-id", {})):
+            if any(
+                self.can(holder, (cap, f"{path}/{name}", data))
+                for cap, name, data in (
+                    ("update", "secret-id", {}),
+                    ("update", "custom-secret-id", {"secret_id": ANY}),
+                    ("read", "role-id", None),
+                    ("update", "role-id", {"role_id": ANY}),
+                )
+            ):
                 self.doubt(f"it can use the AppRoles at {mount[:-1]}, but not see which there are")
         if info is False or (listed[1] and role not in listed[0]):
             return
@@ -1471,6 +1543,14 @@ class Search:
                     break
             else:
                 if self.me["login"] != (mount, role):
+                    if info is None and any(
+                        self.can(holder, (cap, path + "/role-id", data))
+                        for cap, data in (("read", None), ("update", {"role_id": ANY}))
+                    ):
+                        self.doubt(
+                            f"it can get the role ID of the AppRole {role} at {mount[:-1]}, but not "
+                            "see if that is enough to log in"
+                        )
                     return
                 if not self.maybe:
                     self.waiting = True
@@ -1576,13 +1656,20 @@ class Search:
         known = {name for name in (*names, *(way.choice.allowed or ())) if way.choice.takes(name)}
         if way.choice.subset:
             known = {name for name in way.choice.allowed if name not in NOT_ASSIGNABLE}
+            if len(known) <= 5:
+                sets = [
+                    some for size in range(1, len(known) + 1)
+                    for some in itertools.combinations(sorted(known), size)
+                ]  # fmt: skip
+                return [frozenset(names) for names in sets]
             strict = {
                 name for name in known
                 if (rights := self.policy(name)) is None
                 or rights.vague or any(rule.denies for rule in rights.rules.values())
             }  # fmt: skip
             sets = [frozenset({name}) for name in sorted(known)]
-            sets += [known - {name} for name in sorted(strict)] + [known - strict]
+            sets += [known - {name} for name in sorted(known)]
+            sets += [known - strict]
             return [frozenset(names) for names in dict.fromkeys(map(frozenset, sets)) if names]
         if not all_of_them and (way.choice.allowed is None or way.choice.globs):
             self.doubt("it can give itself policies, but not see which there are")
@@ -1651,14 +1738,18 @@ class Search:
         for pattern in choice.patterns():
             for word in FILL:
                 if not writer.rights.complete:
-                    names[meet(pattern, (("+",),), word)] = None
+                    names[meet(pattern, (("*",),), word)] = None
                 for before in "sys/policies/acl/", "sys/policy/":
                     for rule_pattern, rule in writer.rights.rules.items():
                         if rule.caps & set(WRITES):
                             small = tokens(rule_pattern.lower().rstrip("/"))
                             path = meet(small, tuple(before) + pattern, word)
                             names[path and path[len(before) :].rstrip("/")] = None
-        fine = [name for name in names if name and name == name.lower() and choice.takes(name)]
+        fine = [
+            name for name in names
+            if name and name == name.lower() and choice.takes(name)
+            and not {"", ".", ".."} & set(name.split("/"))
+        ]  # fmt: skip
         return sorted(fine, key=lambda name: name == "default")
 
     def barrier(self, holder, way, name):
@@ -1877,7 +1968,7 @@ SETTINGS = {"transit": "keys/", "ssh": "roles/"}  # what says more about a key o
 # What it can do with a key-value secret: a word, the folder in version 2, and one of these rights.
 KEY_USES = (
     ("read", "data/", ("read",)),
-    ("change", "data/", ("create", "update", "patch")),
+    ("change", "data/", ("update", "patch")),  # "create" is only for a name that is not there yet
     ("delete", "data/", ("delete",)),
     ("delete", "delete/", ("update",)),
     ("destroy", "metadata/", ("delete",)),
@@ -2140,9 +2231,10 @@ def examine(server, spend=False):
         facts["blind"] = "this server does not show it those of its own rules that contain a +"
     release = [int(part) for part in re.findall(r"\d+", version)[:3]]
     if product == "Vault":
-        server.lowers = release >= [2, 2]
+        server.lowers = server.lowers_roles = release >= [2, 1, 2]
     else:
         server.lowers = release >= [2, 6, 3]
+        server.lowers_roles = release >= [2, 7, 2] or [2, 6, 5] <= release < [2, 7]
         server.patches = release >= [2, 6]
     # A login of userpass or AppRole that gave the token.
     found = re.fullmatch(r"auth/(.+/)login(?:/([^/]+))?", str(known.get("path") or ""))
@@ -2351,7 +2443,7 @@ def main(argv=None):
     parser.add_argument(
         "--spend-uses",
         action="store_true",
-        help="go on with a token that can be used only a few more times",
+        help="go on with a token that can be used only a few more times, or that may not look itself up",
     )
     parser.add_argument("--json", action="store_true", help="print the result as JSON")
     args = parser.parse_args(argv)

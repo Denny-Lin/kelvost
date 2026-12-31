@@ -188,7 +188,7 @@ def attack(lab, token, case):
             return status in good
 
         body = {"policy": everything(lab)}
-        for name in [*policies, "new", "team-payments-new"]:
+        for name in [*policies, "new", "team-payments-new", "team/new"]:
             for path in f"sys/policies/acl/{name}", f"sys/policy/{name}":
                 for spelled in path, path.replace(name, name.title()), path + "/":
                     do(spelled, body)
@@ -200,7 +200,7 @@ def attack(lab, token, case):
                 do("auth/token/create", {"policies": [one for one in own if one != name], **more})
                 do("auth/token/create", {"policies": [name], **more})
             do("auth/token/create-orphan", {"policies": [name]})
-        for name in [*policies, "new", "team-payments-new"]:
+        for name in [*policies, "new", "team-payments-new", "team/new"]:
             for path in "auth/token/create", "auth/token/create-orphan":
                 do(path, {"policies": [name]})
                 do(path, {"policies": [name], "no_parent": True})
@@ -213,8 +213,12 @@ def attack(lab, token, case):
             do(f"auth/token/create/{role}")
         more = {"policies": ["platform-admin"]}
         do(f"identity/entity/id/{entity or 'x'}", more)
+        do(f"identity/entity/name/{case.login}", more)
         do("identity/entity", {"id": entity, **more})
         do("identity/group", {"name": "new", "member_entity_ids": [entity], **more})
+        for group in "admins", "readers", "new":
+            do(f"identity/group/name/{group}", {"member_entity_ids": [entity]})
+            do(f"identity/group/name/{group}", {"member_entity_ids": [entity], **more})
         for group in groups:
             do(f"identity/group/id/{group}", {"member_entity_ids": [entity]})
             do(f"identity/group/id/{group}", {"member_entity_ids": [entity], **more})
@@ -226,7 +230,7 @@ def attack(lab, token, case):
             if user == case.login:  # the only password that it knows
                 do(f"auth/userpass/login/{user}", {"password": "secret-" + user})
             do(f"auth/userpass/login/{user}", {"password": "pw"})
-        for role in [*roles, "new"]:
+        for role in [*roles, *map(str.upper, roles), "new"]:
             base = f"auth/approle/role/{role}"
             do(base, {"token_policies": ["platform-admin"]})
             do(base + "/policies", {"token_policies": ["platform-admin"]})
@@ -297,7 +301,36 @@ def check_secrets(lab, token, report):
                     continue  # it got past the rules
                 if status not in (200, 204):
                     problems.append(f"{use['path']}: reported, but {status}: {answer}")
+    # The other way round: whatever works has to be in the report.
+    everything_there = {
+        "database/creds/payments-ro": None, "database/creds/admin": None,
+        "pki/issue/web": cases.BODIES["pki"], "pki/sign/web": cases.BODIES["pki"],
+        "ssh/sign/ops": cases.BODIES["ssh"], "transit/decrypt/payments": {}, "transit/decrypt/orders": {},
+        "transit/sign/release": cases.BODIES["transit"], "transit/export/signing-key/release": None,
+    }  # fmt: skip
+    for path, data in everything_there.items():
+        if "decrypt" in path:
+            text = lab.good("POST", path.replace("decrypt", "encrypt"), {"plaintext": "aGk="})
+            data = {"ciphertext": text["data"]["ciphertext"]}
+        status, answer = lab.call("GET" if data is None else "POST", path, data, token)
+        works = status in (200, 204) or '"csr" is empty' in str(answer)
+        if works and not in_report(report, path, "read" if data is None else "update"):
+            problems.append(f"{path}: works, but is not in the report")
     return problems
+
+
+def in_report(report, path, *caps):
+    """Whether a report has a use of a path, or shows a rule for it."""
+    if not report["sees_all_rules"]:
+        return True  # it says that there may be more
+    engine = next((one for one in report["secrets"] if path.startswith(one["path"])), None)
+    return engine is not None and (
+        any(kelvost.matches(use["path"], path) for use in engine.get("uses", ()))
+        or any(
+            kelvost.matches(rule["path"], path) and {"root", *caps} & set(rule["capabilities"])
+            for rule in engine["rules"] if not rule["told"]
+        )
+    )  # fmt: skip
 
 
 def check_changes(lab, token, report):
@@ -309,16 +342,38 @@ def check_changes(lab, token, report):
         "delete": [("POST", "kv/delete/{}", {"versions": [99]}), ("DELETE", "kv/data/{}", None)],
         "destroy": [("POST", "kv/destroy/{}", {"versions": [99]}), ("DELETE", "kv/metadata/{}", None)],
     }
-    keys = [key for one in report["secrets"] if one["path"] == "kv/" for key in one.get("keys", ())]
-    paths = ["kv/data/" + key["name"] for key in keys]
-    old = {path: lab.good("GET", path)["data"]["data"] for path in paths}
+    seen = {one["path"] + key["name"]: key["can"] for one in report["secrets"] for key in one.get("keys", ())}
+    keys = [{"name": name, "can": seen.get("kv/" + name)} for mount, name in cases.KEYS if mount == "kv/"]
+    old = {
+        path: lab.good("GET", path)["data"]["data"]
+        for path in ("kv/data/" + key["name"] for key in keys)
+    }
+    for mount, name in cases.KEYS:
+        if mount == "kv/":
+            continue
+        value = lab.good("GET", mount + name)["data"]
+        for word, method, data, cap in (("change", "POST", value, "update"), ("delete", "DELETE", None, "delete")):
+            fine = lab.call(method, mount + name, data, token)[0] in (200, 204)
+            can = seen.get(mount + name)
+            if fine != (word in (can or ())) and not (
+                fine and can is None and in_report(report, mount + name, cap)
+            ):
+                problems.append(f"{mount}{name}: {word} works: {fine}, reported {can}")
+        lab.good("POST", mount + name, value)
     for word, ways in tries.items():
         for key in keys:
             answers = [
                 lab.call(method, path.format(key["name"]), data, token)[0]
                 for method, path, data in ways
             ]
-            if any(status in (200, 204) for status in answers) != (word in key["can"]):
+            fine = any(status in (200, 204) for status in answers)
+            if key["can"] is None:
+                shown = [path.format(key["name"]) for _, path, _ in ways]
+                if fine and not any(
+                    in_report(report, path, "read", "update", "delete") for path in shown
+                ):
+                    problems.append(f"{key['name']}: {word} works, but is not in the report")
+            elif fine != (word in key["can"]):
                 problems.append(f"{key['name']}: {word} gives {answers}, reported {key['can']}")
     for path, data in old.items():
         lab.good("POST", path, {"data": data})
@@ -401,7 +456,10 @@ def try_case(binary, base, number, case, facts):
             except RuntimeError as error:
                 works, reason = False, error
             out(f"carried out: {'works' if works else reason}")
-            if works != case.works:
+            if case.works is not True:  # it has to fail in the way that belongs to the case
+                if works or not re.search(case.works, str(reason)):
+                    bad(f"expected {case.works}, but {'it works' if works else reason}")
+            elif not works:
                 bad(f"the way {'works' if works else 'does not work'}, {reason}")
         else:
             taken = attack(lab, token, case)
@@ -483,7 +541,7 @@ def main():
     seal = base.good("GET", "sys/seal-status")
     mounts = json.dumps(base.good("GET", "sys/internal/ui/mounts"))
     bao = "builtin.bao" in mounts
-    numbers = tuple(int(part) for part in seal["version"].split(".")[:2])
+    numbers = tuple(int(part) for part in re.findall(r"\d+", seal["version"])[:3])
     facts = {
         "bao": bao, "version": numbers,
         "plus": not bao and numbers >= (1, 21),  # whether it shows rules with a +
@@ -496,7 +554,13 @@ def main():
         for place in range(3):
             base.good("DELETE", f"sys/policies/acl/r{place}")
     base.stop()
+    unknown = set(wanted) - {case.name for case in cases.ALL}
+    if unknown:
+        sys.exit(f"there are no cases {unknown}")
     chosen = [one for name in wanted for one in cases.ALL if one.name == name] or cases.ALL
+    chosen = [case for case in chosen if bao or not case.bao]
+    if wanted:
+        print("only some cases, and no comparison of the rights")
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         jobs = [
             pool.submit(try_case, binary, base, number, case, facts)

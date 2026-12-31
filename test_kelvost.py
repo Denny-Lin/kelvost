@@ -364,6 +364,49 @@ class Secrets(unittest.TestCase):
         return kelvost.examine(server)["secrets"][0]
 
 
+class Reviewed(unittest.TestCase):
+    """Wrong answers that somebody found by reading the code."""
+
+    def two(self, one, other, **more):
+        server = Fake({"a": one, "b": other}, ["a", "b"], **more)
+        return kelvost.examine(server)["full_control"]["answer"]
+
+    def test_a_name_with_a_slash(self):
+        text = rule("auth/token/create", "update", "sudo")
+        text += rule("sys/policies/acl/team/*", "read", "update")
+        text += rule("sys/policies/acl/default", "read") + rule("sys/policies/acl/mine", "read")
+        self.assertEqual(answer(text), "yes")
+
+    def test_a_more_exact_rule_takes_away(self):
+        wide = rule("auth/token/create", "update") + rule("sys/policies/*", "create", "read", "update")
+        self.assertEqual(self.two(wide, rule("sys/policies/acl/*", "read", "list")), "yes")
+
+    def test_token_roles_that_it_cannot_list(self):
+        text = rule("auth/token/create/*", "update") + rule("auth/token/roles/*", "read") + SEE
+        self.assertEqual(answer(text), "not certain")
+
+    def test_a_role_id_may_be_enough(self):
+        text = rule("auth/approle/role", "list") + rule("auth/approle/role/ci/role-id", "read") + SEE
+        self.assertEqual(answer(text, lists={"auth/approle/role": ["ci"]}), "not certain")
+
+    def test_expired_rules(self):
+        path = "sys/policies/acl/mine"
+        for when, expected in ("2020-01-01T00:00:00Z", "yes"), ("2999-01-01T00:00:00Z", "no"):
+            text = rule("auth/token/create", "update", "sudo") + rule("sys/policies/acl/*", "read")
+            more = rule(path, "update") + rule(path, "deny", more=f'expiration = "{when}"')
+            rights, _ = kelvost.rights_of(text + more)
+            self.assertEqual(rights.find(path)[0].denies, expected == "no")
+
+    def test_a_name_inside_a_part_of_a_path(self):
+        _, unknown = kelvost.rights_of(rule("sys/policies/acl/{{identity.entity.name}}-x", "deny"))
+        self.assertEqual([pattern for pattern, _ in unknown], ["sys/policies/acl/*"])
+
+    def test_create_does_not_change(self):
+        text = rule("kv/data/*", "create") + rule("kv/metadata/*", "list")
+        engine = ask(text, lists={"kv/metadata/": ["a"]})["secrets"][0]
+        self.assertEqual(engine["keys"][0]["can"], [])
+
+
 class Care(unittest.TestCase):
     def test_a_wrapping_token_is_left_alone(self):
         server = Fake({"mine": SEE}, ["mine"])
