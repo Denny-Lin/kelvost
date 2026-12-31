@@ -561,6 +561,113 @@ class Fourth(unittest.TestCase):
                 kelvost.Server(address, "token")
 
 
+class OneAfterTheOther(unittest.TestCase):
+    """Steps that each work alone, but not together."""
+
+    KEEP = rule("sys/policies/acl/ops", "deny") + rule("sys/policy/ops", "deny")
+    WRITER = rule("sys/policies/acl/ops", "update")
+    SEE_USERS = rule("auth/userpass/users", "list") + rule("identity/mfa/login-enforcement", "list")
+
+    def answer(self, text, writer="", reads=None):
+        policies = {"mine": text + SEE, "writer": self.WRITER + writer, "ops": self.KEEP}
+        server = Fake(policies, ["mine"], reads)
+        server.me["entity_id"] = "e1" if reads else ""
+        return kelvost.examine(server)["full_control"]
+
+    def test_a_user_is_written_twice(self):
+        for caps, wanted in (("create",), "not certain"), (("create", "update"), "yes"):
+            found = self.answer(rule("auth/userpass/users/svc", *caps) + self.SEE_USERS)
+            self.assertEqual(found["answer"], wanted)
+        self.assertEqual([step["needs"][0]["capability"] for step in found["steps"]],
+                         ["create", "update", "update"])  # fmt: skip
+
+    def test_another_user_instead(self):
+        found = self.answer(rule("auth/userpass/users/*", "create") + self.SEE_USERS)
+        self.assertEqual(found["answer"], "yes")
+        self.assertEqual([step.get("user") for step in found["steps"]], ["new", None, "kelvost"])
+        self.assertIn("the user kelvost at", found["steps"][2]["text"])
+        self.assertEqual(found["steps"][2]["needs"][0]["path"], "auth/userpass/users/kelvost")
+
+    def test_an_entity_that_loses_the_right(self):
+        path = "identity/entity/id/e1"
+        text, reads = rule(path, "read", "update"), {path: {"name": "bob"}}
+        self.assertEqual(self.answer(text, reads=reads)["answer"], "yes")
+        self.assertEqual(self.answer(text, rule(path, "deny"), reads)["answer"], "not certain")
+
+
+class Fifth(unittest.TestCase):
+    def test_a_group_above(self):
+        path = "identity/group/id/g1"
+        for more, wanted in ({}, "yes"), ({"parent_group_ids": ["g0"]}, "not certain"):
+            reads = {path: {"name": "ops", "type": "internal", "policies": [], **more}}
+            server = Fake(
+                {"mine": rule(path, "read", "update") + SEE, "admin": ADMIN}, ["mine"], reads
+            )
+            server.me["entity_id"] = "e1"
+            self.assertEqual(kelvost.examine(server)["full_control"]["answer"], wanted)
+
+    def test_names_of_groups_in_upper_case(self):
+        for version, plugin, name, wanted in (
+            ("2.2.2", "vault", "Ops", "not certain"),
+            ("2.2.2", "vault", "ops", "yes"),
+            ("1.20.4", "vault", "Ops", "yes"),
+            ("2.7.4", "bao", "Ops", "yes"),
+        ):
+            path = "identity/group/name/" + name
+            text = rule(path, "read", "update") + SEE
+            server = Fake({"mine": text, "admin": ADMIN}, ["mine"], version=version, plugin=plugin)
+            server.me["entity_id"] = "e1"
+            self.assertEqual(kelvost.examine(server)["full_control"]["answer"], wanted, (version, name))
+
+    def test_a_policy_that_takes_only_the_right_to_read(self):
+        role = "auth/approle/role/x"
+        policies = {
+            "a": rule(role, "read") + rule(role + "/*", "read") + rule("auth/approle/role", "list")
+            + rule("auth/token/create", "update") + SEE,
+            "b": rule(role + "/role-id", "list"), "admin": ADMIN,
+        }  # fmt: skip
+        reads = {role: {"bind_secret_id": False, "token_policies": ["admin"]}}
+        server = Fake(policies, ["a", "b"], reads, {"auth/approle/role": ["x"]})
+        self.assertEqual(kelvost.examine(server)["full_control"]["answer"], "not certain")
+
+    def test_a_role_that_gives_batch_tokens_if_not_asked(self):
+        path = "auth/token/roles/ci"
+        policies = {
+            "mine": rule("auth/token/create/ci", "update") + rule(path, "read") + SEE,
+            "maker": rule("auth/token/create", "update", "sudo"), "admin": ADMIN,
+        }  # fmt: skip
+        reads = {path: {"allowed_policies": ["maker"], "orphan": True, "token_type": "default-batch"}}
+        found = kelvost.examine(Fake(policies, ["mine"], reads))["full_control"]
+        self.assertEqual(found["answer"], "yes")
+        self.assertIn("type=service", found["steps"][0]["text"])
+
+    def test_two_control_groups(self):
+        def group(name):
+            return (
+                'path "kv/data/x" { capabilities = ["read"]\n control_group = { factor "f" { identity '
+                '{ group_names = ["%s"] approvals = 1 } } } }\n' % name
+            )
+
+        more = 'denied_parameters = { "no_default_policy" = [] }'
+        for other, wanted in ("a", "yes"), ("b", "not certain"):
+            policies = {
+                "mine": rule("auth/token/create", "update", "sudo", more=more) + SEE,
+                "admin": ADMIN + group("a"), "default": group(other),
+            }  # fmt: skip
+            server = Fake(policies, ["mine"], plugin="bao", version="2.7.1")
+            self.assertEqual(kelvost.examine(server)["full_control"]["answer"], wanted)
+
+    def test_it_says_that_other_tokens_may_reach_more(self):
+        path = "auth/token/roles/ci"
+        policies = {
+            "mine": rule("auth/token/create/ci", "update") + rule(path, "read") + SEE,
+            "prod": rule("kv/data/prod/*", "read"),
+        }
+        server = Fake(policies, ["mine"], {path: {"allowed_policies": ["prod"], "orphan": True}})
+        self.assertTrue(kelvost.examine(server)["other_tokens"])
+        self.assertFalse(ask(SEE)["other_tokens"])
+
+
 class Care(unittest.TestCase):
     def test_a_wrapping_token_is_left_alone(self):
         server = Fake({"mine": SEE}, ["mine"])

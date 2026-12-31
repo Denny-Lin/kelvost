@@ -46,6 +46,8 @@ Full control: NOT CERTAIN
        with update on sys/policies/acl/platform-admin
 
 Secrets it can reach: none that it can see
+
+This is what the given token can do itself. Another token that it can get may reach more.
 ```
 
 It is not certain because this account may not see whether the two `if` are true. On the test server

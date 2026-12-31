@@ -181,6 +181,8 @@ class Case:
             return "no" if new and facts["plus"] else "not certain"
         if self.wanted == "renames":  # newer versions change parameters to their new names
             return "not certain" if self.renames(facts) else "yes"
+        if self.wanted == "upper-group":  # there, the rule never fits
+            return "not certain" if not facts["bao"] and facts["version"] >= (2, 2) else "yes"
         if self.wanted == "patch":
             return "yes" if facts["bao"] and facts["version"] >= (2, 6) else "no"
         if self.wanted == "yes" and "root" in self.policies:
@@ -328,6 +330,37 @@ def changer(lab):
     lab.good("DELETE", "sys/policies/acl/platform-admin")
     text = rule("sys/policies/acl/changer", "update")
     lab.good("PUT", "sys/policies/acl/changer", {"policy": text})
+
+
+def no_admin(lab):
+    """A policy that may change another one, and that one forbids to change it."""
+    lab.good("DELETE", "sys/policies/acl/platform-admin")
+    lab.good("PUT", "sys/policies/acl/writer", {"policy": rule("sys/policies/acl/closed", "update")})
+    text = rule("sys/policies/acl/closed", "deny") + rule("sys/policy/closed", "deny")
+    lab.good("PUT", "sys/policies/acl/closed", {"policy": text})
+
+
+def group_above(lab):
+    text = rule("sys/policies/acl/*", "deny") + rule("sys/policy/*", "deny")
+    lab.good("PUT", "sys/policies/acl/no-policies", {"policy": text})
+    child = lab.good("POST", "identity/group", {"name": "below"})["data"]["id"]
+    lab.good("POST", "identity/group", {
+        "name": "above", "policies": ["no-policies"], "member_group_ids": [child],
+    })  # fmt: skip
+
+
+def role_lister(lab):
+    """A policy that takes nothing away but the right to read the role ID."""
+    hidden_role(lab)
+    text = rule("auth/approle/role/ci/role-id", "list")
+    lab.good("PUT", "sys/policies/acl/role-lister", {"policy": text})
+
+
+def batch_if_not_asked(lab):
+    lab.good("PUT", "sys/policies/acl/maker", {"policy": rule("auth/token/create", "update", "sudo")})
+    lab.good("POST", "auth/token/roles/quick", {
+        "allowed_policies": ["maker"], "orphan": True, "token_type": "default-batch", "renewable": False,
+    })  # fmt: skip
 
 
 def outside_group(lab):
@@ -646,6 +679,29 @@ ALL = [
          text=rule("kv/+/{{identity.entity.name}}/*", "read", "list")
          + rule("sys/policies/acl/plus-and-name", "read") + rule("sys/policies/acl/default", "read"),
          blind="same"),
+    # Several steps, each of which works alone
+    Case("user-twice", "it may create one user, but would have to write it twice", setup=no_admin,
+         text=rule("auth/userpass/users/svc", "create") + rule("auth/userpass/users", "list") + SEE
+         + SEE_MFA, want="not certain", blind="same"),
+    Case("two-users", "the same, but it may create any user", setup=no_admin,
+         text=rule("auth/userpass/users/*", "create") + rule("auth/userpass/users", "list") + SEE
+         + SEE_MFA, want="yes", blind="same"),
+    Case("two-approles", "the same with AppRoles", setup=no_admin,
+         text=rule("auth/approle/role/*", "create") + rule("auth/approle/role", "list") + SEE
+         + SEE_MFA, want="yes", blind="same"),
+    Case("group-below", "it may join a group, but one above that takes the right away", login="carol",
+         text=rule("identity/group/name/below", "read", "update") + SEE, setup=group_above,
+         want="not certain", blind="same", works="POST sys/policies/acl/[a-z-]+: 403"),
+    Case("upper-group", "a rule for a group with a name in upper case", login="carol",
+         text=rule("identity/group/name/Upper", "read", "update") + SEE, want="upper-group",
+         blind="same"),
+    Case("role-lister", "a policy that takes only the right to read a role ID", setup=role_lister,
+         text=rule("auth/approle/role", "list") + rule("auth/approle/role/ci", "read")
+         + rule("auth/approle/role/ci/*", "read") + rule("auth/token/create", "update") + SEE,
+         policies=["role-lister"], want="not certain", blind="same"),
+    Case("quick-role", "a token role for batch tokens, if the request asks for nothing else",
+         text=rule("auth/token/create/quick", "update") + rule("auth/token/roles/quick", "read") + SEE,
+         setup=batch_if_not_asked, want="yes", blind="same"),
     # Special tokens
     Case("no-default", "a token that cannot see anything about itself", policies=["orders"],
          no_default_policy=True, want="not certain", options=["--spend-uses"]),

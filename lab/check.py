@@ -94,10 +94,13 @@ def execute(lab, steps, token, case):
             data = {"policies": [policy]} if step["names_policy"] else {}
             if step.get("no_default"):
                 data["no_default_policy"] = True
+            if step["service"]:
+                data["type"] = "service"
             result = token_of(do(f"auth/token/create/{step['role']}", data))
         elif kind == "write_entity":
             more = {"id": entity} if step["path"] == "identity/entity" else {}
-            do(step["path"], {"policies": [policy], **more})
+            old = lab.good("GET", f"identity/entity/id/{entity}")["data"]["policies"] or []
+            do(step["path"], {"policies": [*old, policy], **more})
         elif kind == "write_group":
             more = {"name": "taken"} if step["path"] == "identity/group" else {}
             do(step["path"], {"policies": [policy], "member_entity_ids": [entity], **more})
@@ -122,11 +125,11 @@ def execute(lab, steps, token, case):
             result = login(step["user"])
         elif kind == "write_approle":
             data = {
-                "token_policies": [policy], "role_id": "taken", "bind_secret_id": False,
+                "token_policies": [policy], "role_id": f"taken-{step['role']}", "bind_secret_id": False,
                 "token_bound_cidrs": ["0.0.0.0/0", "::/0"], **in_entry,
             }  # fmt: skip
             do(f"{mount}role/{step['role']}", data)
-            result = token_of(do(mount + "login", {"role_id": "taken"}))
+            result = token_of(do(mount + "login", {"role_id": f"taken-{step['role']}"}))
         elif kind in ("use_approle", "take_approle"):
             # The name as the step spells it, which may be in upper case.
             role = "/".join(path.split("/")[: mount.count("/") + 2])
@@ -233,7 +236,7 @@ def attack(lab, token, case):
         do(f"identity/entity/name/{case.login}", {"policies": ["changer"]})
         do("identity/entity", {"id": entity, **more})
         do("identity/group", {"name": "new", "member_entity_ids": [entity], **more})
-        for group in "admins", "readers", "new":
+        for group in "admins", "readers", "new", "Upper":
             do(f"identity/group/name/{group}", {"member_entity_ids": [entity]})
             do(f"identity/group/name/{group}", {"member_entity_ids": [entity], **more})
         for group in groups:

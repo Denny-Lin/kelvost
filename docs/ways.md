@@ -23,7 +23,7 @@ only if the token can then create another one without them. Otherwise the answer
 Policies, users and AppRoles always have names in lower case. Vault before 2.1.2 and OpenBao before
 2.6.3 (for AppRoles before 2.6.5, and 2.7.0 and 2.7.1) compare a name with the rules before they change
 it to lower case. There, a name in upper case can escape from a rule that forbids it. `kelvost` tries
-this and names it as a condition.
+this and names it as a condition. Vault from 2.2 on also does this with the names of entities and groups.
 
 The server adds the policy `default` to most new tokens, and its rules can take away what another policy
 gives. If that matters, the step says that the token has to be made without it.
@@ -76,6 +76,8 @@ It was tried on Vault 1.20.4 and 2.2.2, and on OpenBao 2.4.4, 2.7.1 and 2.7.4.
   the token cannot read its policies, `kelvost` does not take a list for complete.
 - A user or role that it can log in as may get more rights from its groups. It names this as a reason
   for `not certain`, but does not look these groups up.
+- It lists the secrets of the given token only, not those of other tokens that it can get.
+- It does not mention the right to read the custom metadata of a secret.
 - It does not look into the cubbyhole of the token.
 - It does not look into namespaces, and was never tried with Vault Enterprise.
 - It does not open secrets. A secret may hold a stronger token or password.
