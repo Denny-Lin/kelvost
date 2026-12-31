@@ -1279,10 +1279,17 @@ class Search:
             conditions = list(bare[1]) + limits_of(data)
             if not data.get("token_no_default_policy") and (allowed or globs):
                 allowed = allowed + ["default"]
+            if allowed or globs or denied or denied_globs:
+                default = not data.get("token_no_default_policy") and not any(
+                    matches(pattern, "default", True) for pattern in denied + denied_globs
+                )
+            else:
+                default = "default" in holder.direct or bool(self.can(holder, ("sudo", path, None)))
             if allowed or globs:
                 choice = Choice(allowed=set(allowed), globs=globs, denied=denied + denied_globs)
             elif denied or denied_globs:
                 choice = Choice(denied=denied + denied_globs)
+                allowed = sorted(holder.direct)  # what it gives if the request names none
             elif self.can(holder, ("sudo", path, None)):
                 choice = Choice()
                 bare = (bare[0] + [Need("sudo", path)], bare[1])
@@ -1311,12 +1318,6 @@ class Search:
             orphan = bool(data.get("orphan"))
             batch = str(data.get("token_type")) in ("batch", "default-batch")
             base = "clean" if orphan or not holder.entity else "entity"
-            if allowed or globs or denied or denied_globs:
-                default = not data.get("token_no_default_policy") and not any(
-                    matches(pattern, "default", True) for pattern in denied + denied_globs
-                )
-            else:
-                default = not choice.subset or "default" in holder.direct
             more = {**({"policies": ANY} if found else {}), "no_default_policy": True}
             avoid = without_default("request", self.can(holder, ("update", path, more)))
             creates_more = not batch and not data.get("token_num_uses")

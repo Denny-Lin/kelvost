@@ -324,7 +324,8 @@ def slashed_policy(lab):
 
 
 def changer(lab):
-    """A policy that may change only itself."""
+    """A policy that may change only itself, and no other one that leads further."""
+    lab.good("DELETE", "sys/policies/acl/platform-admin")
     text = rule("sys/policies/acl/changer", "update")
     lab.good("PUT", "sys/policies/acl/changer", {"policy": text})
 
@@ -335,7 +336,8 @@ def outside_group(lab):
 
 
 def wide_default(lab):
-    """Everybody may read the policies, which counts before a wider rule."""
+    """Everybody may read the policies, which counts before the wider rule of the only admin."""
+    lab.good("DELETE", "sys/policies/acl/platform-admin")
     old = lab.good("GET", "sys/policies/acl/default")["data"]["policy"]
     lab.good("PUT", "sys/policies/acl/default", {"policy": old + SEE})
     text = rule("sys/policies/*", "create", "read", "update", "delete", "list")
@@ -513,21 +515,19 @@ ALL = [
          want="not certain", blind="same"),
     Case("default-added", "the default policy takes away what the new token should do",
          text=rule("auth/token/create", "update", "sudo",
-                   more='allowed_parameters = { "policies" = [["policy-admin"]] }') + SEE,
+                   more='allowed_parameters = { "policies" = [], "no_parent" = [] }') + SEE,
          setup=wide_default, want="not certain", blind="same"),
     Case("default-avoided", "but it may ask for a token without it",
          text=rule("auth/token/create", "update", "sudo",
-                   more='allowed_parameters = { "policies" = [["policy-admin"]], "*" = [] }') + SEE,
+                   more='allowed_parameters = { "policies" = [], "no_default_policy" = [] }') + SEE,
          setup=wide_default, want="yes", blind="same"),
     Case("default-in-user", "the same for a new user",
-         text=rule("auth/userpass/users/*", "create", "update", more='allowed_parameters = '
-                   '{ "token_policies" = [["policy-admin"]], "*" = [] }')
+         text=rule("auth/userpass/users/*", "create", "update")
          + rule("auth/userpass/users", "list") + SEE + SEE_MFA,
          setup=wide_default, want="yes", blind="same"),
     # Identity
     Case("entity-subset", "a policy of the entity does not count for a child token", login="carol",
-         text=rule("identity/entity/name/carol", "update",
-                   more='allowed_parameters = { "policies" = [["changer"]] }')
+         text=rule("identity/entity/name/carol", "update")
          + rule("auth/token/create", "update") + rule("sys/policies/acl", "list")
          + rule("sys/policies/acl/+", "read") + rule("sys/policies/acl/changer", "deny"),
          setup=changer, want="not certain", blind="same"),
@@ -644,7 +644,8 @@ ALL = [
          + rule("legacy/*", "list", "create") + SEE, blind="same"),
     Case("plus-and-name", "a rule with a + and the name of the user", login="bob",
          text=rule("kv/+/{{identity.entity.name}}/*", "read", "list")
-         + rule("sys/policies/acl/plus-and-name", "read") + rule("sys/policies/acl/default", "read")),
+         + rule("sys/policies/acl/plus-and-name", "read") + rule("sys/policies/acl/default", "read"),
+         blind="same"),
     # Special tokens
     Case("no-default", "a token that cannot see anything about itself", policies=["orders"],
          no_default_policy=True, want="not certain", options=["--spend-uses"]),

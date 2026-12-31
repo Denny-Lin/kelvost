@@ -472,6 +472,18 @@ class Default(unittest.TestCase):
         reads["auth/token/roles/ops"]["disallowed_policies"] = ["default"]
         self.assertEqual(self.answer(text, reads)["answer"], "yes")
 
+    def test_a_role_that_only_forbids(self):
+        """It adds the policy default, also to a token without it. One without any lists does not."""
+        text = (
+            rule("sys/policies/acl/default", "read", "update")
+            + rule("auth/token/create/ops", "update", more='denied_parameters = { "policies" = [] }')
+            + rule("auth/token/roles/ops", "read") + SEE
+        )  # fmt: skip
+        for role, wanted in ({"disallowed_policies": ["x"]}, "yes"), ({}, "not certain"):
+            reads = {"auth/token/roles/ops": {"orphan": True, **role}}
+            server = Fake({"ci": text, "default": ""}, ["ci"], reads)
+            self.assertEqual(kelvost.examine(server)["full_control"]["answer"], wanted)
+
     def test_a_new_user(self):
         see = rule("auth/userpass/users", "list") + rule("identity/mfa/login-enforcement", "list")
         for more, wanted in (
