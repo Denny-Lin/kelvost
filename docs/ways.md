@@ -7,7 +7,7 @@ policy. From the given token, `kelvost` follows these ways, also several in a ro
 
 | Way | Rights it takes |
 |---|---|
-| change a policy that the token has | `update` on `sys/policies/acl/NAME` or `sys/policy/NAME`, on OpenBao from 2.6 on also `patch` |
+| change a policy that the token has | `update` on `sys/policies/acl/NAME` or `sys/policy/NAME`, on OpenBao from 2.6.1 on also `patch` |
 | create a token with any policy | `update` and `sudo` on `auth/token/create` or `auth/token/create-orphan` |
 | create a token without a policy that takes rights away | `update` on `auth/token/create` or `auth/token/create-orphan` |
 | create a token from a token role | `update` on `auth/token/create/ROLE`, and a role that allows the policy or that it may write |
@@ -70,7 +70,7 @@ Be aware of this:
 
 ## What it does not tell you
 
-It was tried on Vault 1.20.4 and 2.2.2, and on OpenBao 2.4.4, 2.7.1 and 2.7.4.
+It was tried on Vault 1.20.4 and 2.2.2, and on OpenBao 2.4.4, 2.6.0, 2.7.1 and 2.7.4.
 
 - **OpenBao, and Vault before 1.21, do not show a token those of its rules that contain a `+`.** The
   answer is then never `no`, unless the token may read all of its own policies.

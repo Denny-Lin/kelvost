@@ -7,8 +7,13 @@ import http.server
 import io
 import itertools
 import json
+import os
+import shutil
 import socket
 import ssl
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -778,6 +783,25 @@ class Care(unittest.TestCase):
         steps = kelvost.examine(Fake(policies, ["default", "mine", "see"]))["full_control"]["steps"]
         self.assertEqual(steps[0]["policy"], "default")  # with the other one, it would lose sudo
 
+    def test_patch_came_with_openbao_2_6_1(self):
+        text = rule("sys/policies/acl/mine", "patch", "read") + rule("sys/policies/acl/default", "read")
+        for version, wanted in ("2.6.0", "no"), ("2.6.1", "yes"):
+            self.assertEqual(answer(text, version=version, plugin="bao"), wanted)
+
+    def test_delete_a_policy_that_stops_another_token(self):
+        text = rule("auth/userpass/users/bob/password", "update") + rule("auth/userpass/users/bob", "read")
+        for stop, wanted in (rule("sys/policies/acl/writer", "deny"), True), (rule("kv/a", "read"), False):
+            server = Fake(
+                {
+                    "mine": text + rule("sys/policies/acl/guard", "read", "delete")
+                    + rule("sys/policies/acl/writer", "read"),
+                    "writer": rule("sys/policies/acl/writer", "create"), "guard": stop,
+                },
+                ["mine"], {"auth/userpass/users/bob": {"token_policies": ["writer", "guard"]}},
+            )  # fmt: skip
+            result = kelvost.examine(server)["full_control"]
+            self.assertEqual("another token's policy guard" in str(result["reasons"]), wanted)
+
     def test_a_patch_needs_a_policy_that_is_there(self):
         text = rule("sys/policies/acl/ops", "read", "patch") + rule("auth/token/create", "update", "sudo")
         text += rule("sys/policies/acl/mine", "read") + rule("sys/policies/acl/default", "read")
@@ -1252,7 +1276,7 @@ class Names(unittest.TestCase):
 class Network(unittest.TestCase):
     """The requests themselves, with a small server on this computer."""
 
-    def serve(self, answers):
+    def serve(self, answers, place="/login", certificate=None):
         """A server that gives these answers one after the other, and what it was asked."""
         asked = []
 
@@ -1265,7 +1289,7 @@ class Network(unittest.TestCase):
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(text)))
                 if status == 302:
-                    self.send_header("Location", "/login")
+                    self.send_header("Location", place)
                 if status == 429:
                     self.send_header("Retry-After", "0")
                 self.end_headers()
@@ -1278,12 +1302,68 @@ class Network(unittest.TestCase):
 
         web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         web.daemon_threads = True
+        if certificate:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(certificate)
+            web.socket = context.wrap_socket(web.socket, server_side=True, do_handshake_on_connect=False)
+            web.handle_error = lambda *_: None
         threading.Thread(target=web.serve_forever, args=(0.01,), daemon=True).start()
         self.addCleanup(web.server_close)
         self.addCleanup(web.shutdown)
         server = kelvost.Server(f"http://127.0.0.1:{web.server_port}", "secret-token")
         self.addCleanup(lambda: server.link and server.link.close())
         return server, asked
+
+    def test_sent_on_to_another_address(self):
+        server, asked = self.serve([(302, b"")], "https://other.example/v1/x")
+        with self.assertRaisesRegex(kelvost.Failure, "https://other.example. Use that"):
+            server.read("sys/policies/acl/a")
+        self.assertEqual(len(asked), 1)
+
+    def test_sealed_in_between(self):
+        server, _ = self.serve([(503, b'{"errors": ["Vault is sealed"]}')])
+        with self.assertRaisesRegex(kelvost.Failure, "sealed"):
+            server.read("sys/policies/acl/a")
+
+    @unittest.skipUnless(shutil.which("openssl"), "needs openssl to make a certificate")
+    def test_certificates(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder)
+        both, alone = os.path.join(folder, "both.pem"), os.path.join(folder, "alone.pem")
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-keyout", both, "-out", alone,
+             "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost"],
+            check=True, capture_output=True,
+        )  # fmt: skip
+        with open(alone) as one, open(both, "a") as other:
+            other.write(one.read())
+        good = (200, b'{"request_id": "r", "data": {"policy": "x"}}')
+        for host, insecure, ca_cert, wanted in (
+            ("localhost", False, alone, None),
+            ("localhost", False, None, "not trusted"),
+            ("127.0.0.1", False, alone, "for another name"),
+            ("127.0.0.1", True, None, None),
+        ):
+            plain, asked = self.serve([good], certificate=both)
+            server = kelvost.Server(f"https://{host}:{plain.port}", "t", insecure, ca_cert)
+            if wanted:
+                with self.assertRaisesRegex(kelvost.Failure, wanted):
+                    server.read("sys/policies/acl/a")
+            else:
+                self.assertEqual(server.read("sys/policies/acl/a"), {"policy": "x"})
+                server.link.close()
+            self.assertEqual(len(asked), 0 if wanted else 1)  # the token stays here otherwise
+
+    def test_a_result_that_cannot_be_written(self):
+        code = "import kelvost, os; kelvost.main = lambda: print('x' * 99999)\nkelvost._run()"
+        try:
+            full = open("/dev/full", "w")
+        except OSError:
+            self.skipTest("only Linux has this file")
+        with full:
+            run = subprocess.run([sys.executable, "-c", code], stdout=full, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(run.returncode, 1)
+        self.assertRegex(run.stderr, "^kelvost: cannot write the result: [^\n]*\n$")
 
     def test_a_list_is_a_get(self):
         server, asked = self.serve([(200, b'{"request_id": "r", "data": {"keys": ["a"]}}')])

@@ -11,7 +11,7 @@ kelvost ADDRESS [--ca-cert FILE | -k] [--spend-uses] [--json]
 Without installing it, write `python3 kelvost.py` instead of `kelvost`.
 
 `ADDRESS` is the address of the server, such as `https://vault.example.com:8200`. The token comes
-from the environment variable `VAULT_TOKEN` or `BAO_TOKEN`. If neither is set, `kelvost` asks for it.
+from the environment variable `VAULT_TOKEN` or, if that is not set, `BAO_TOKEN`. If neither is set, `kelvost` asks for it.
 It is never an option, because other users of the computer could then see it.
 
 | Option | What it does |

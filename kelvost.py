@@ -244,10 +244,16 @@ class Server:
                 self.sent += 1
                 return answer, text
             except ssl.SSLCertVerificationError as error:
+                self.link.close()
                 if error.verify_code in (62, 64):  # another host name or another address
                     raise Failure(
                         f"the certificate of {self.name} is for another name: {error.verify_message}\n"
                         "Use the name that is in the certificate. In a test network, -k accepts any."
+                    ) from None
+                if error.verify_code in (9, 10):  # not valid yet, or no longer
+                    raise Failure(
+                        f"the certificate of {self.name} is not valid at this time: {error.verify_message}\n"
+                        "Look at the clock of this computer. In a test network, -k accepts any."
                     ) from None
                 raise Failure(
                     f"the certificate of {self.name} is not trusted: {error.verify_message}\n"
@@ -2413,6 +2419,12 @@ class Search:
             fine += ["sys/rotate/config*", "sys/rotate/keyring*", "sys/rotate/root*"]
         fine += [path + "*" for path, kind in known.items() if kind in ("userpass", "approle")]
         childless = any(not holder.creates for holder in self.holders)
+        # The policies of tokens that may have more rights without one of them.
+        stops = set()
+        for holder in self.holders:
+            self.watch_time()
+            if len(holder.policies) > 1 and not isinstance(holder, Several) and self.forbidden(holder):
+                stops |= holder.policies
         for holder in self.holders:
             for pattern, rule in sorted(holder.rights.rules.items()):
                 if rule.denies:
@@ -2458,10 +2470,18 @@ class Search:
                     continue
                 if not any(covers(path, pattern) for path in fine) or self.odd(pattern, rule, known):
                     self.doubt(f"it can write to {pattern}, which kelvost does not follow")
-            for name in sorted(holder.policies):
-                for path in "sys/policies/acl/" + name, "sys/policy/" + name:
-                    if self.may(holder, "delete", path) is not False:
-                        self.doubt(f"it can delete its policy {name}, which may forbid something")
+            if any(
+                "delete" in rule.caps and meet(tokens(pattern), tokens(top), "x")
+                for pattern, rule in holder.rights.rules.items()
+                for top in ("sys/policies/acl/*", "sys/policy/*")
+            ) or (holder.own and not holder.rights.complete):
+                for name in sorted(holder.policies | stops):
+                    if any(
+                        self.may(holder, "delete", path + name) is not False
+                        for path in ("sys/policies/acl/", "sys/policy/")
+                    ):
+                        whose = "its" if name in holder.policies else "another token's"
+                        self.doubt(f"it can delete {whose} policy {name}, which may forbid something")
             if not holder.own and not holder.rights.complete and not isinstance(holder, Several):
                 self.doubt(
                     f"the policy {label(holder.policies)} has a rule with a name that depends on "
@@ -2516,7 +2536,7 @@ class Search:
 HARMLESS = (
     "auth/token/*", "auth/+/login*", "sys/policies/*", "sys/policy/*", "sys/capabilities*", "sys/internal/*", "sys/leases*", "sys/renew*",
     "sys/revoke*", "sys/wrapping/*", "sys/tools/*", "sys/control-group/request*", "sys/seal*",
-    "sys/step-down*", "sys/metrics*", "sys/quotas/*", "sys/rotate*", "sys/mounts/*",
+    "sys/step-down*", "sys/metrics*", "sys/quotas/*", "sys/rotate*", "sys/mounts/*", "sys/locked-users/*",
     "sys/config/ui*", "sys/config/cors*", "sys/events/*", "identity/lookup/*",
     "identity/oidc/provider/*", "identity/oidc/token/*",
 )  # fmt: skip
@@ -2943,7 +2963,7 @@ def examine(server, spend=False):
         server.renames = release >= [2, 7, 4]
         server.lowers = release >= [2, 6, 3]
         server.lowers_roles = release >= [2, 7, 2] or [2, 6, 5] <= release < [2, 7]
-        server.patches = release >= [2, 6]
+        server.patches = release >= [2, 6, 1]
     # A login of userpass or AppRole that gave the token.
     found = re.fullmatch(r"auth/(.+/)login(?:/([^/]+))?", str(known.get("path") or ""))
     who = found and (found[2] or (known.get("meta") or {}).get("role_name"))
@@ -3239,9 +3259,10 @@ def _run():
         sys.exit(130)
     except OSError as error:
         # A program such as head has read enough. Windows calls this an invalid argument.
+        # What is left goes nowhere, or Python would try to write it once more at the end.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         if error.errno not in (errno.EPIPE, errno.EINVAL):
             sys.exit(f"kelvost: cannot write the result: {error.strerror}")
-        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
     except Exception as error:
         # Without the text of the error, because it could hold anything that the server sent.
         place = error.__traceback__

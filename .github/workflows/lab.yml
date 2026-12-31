@@ -34,6 +34,9 @@ jobs:
           - name: openbao-2.7.1 # treats upper case in names of AppRoles like older versions
             url: https://github.com/openbao/openbao/releases/download/v2.7.1/openbao_2.7.1_linux_amd64.tar.gz
             sum: 0e2f1ce10d124e03112b50dd2fbec6b78003783253bc3a91587938f39d1e2243
+          - name: openbao-2.6.0 # the last version that cannot change a policy with patch
+            url: https://github.com/openbao/openbao/releases/download/v2.6.0/openbao_2.6.0_linux_amd64.tar.gz
+            sum: 42d83073f2d7a28ed408840138b0312111a8d4b2f5617086f009150336dad6d4
           - name: openbao-2.4.4
             url: https://github.com/openbao/openbao/releases/download/v2.4.4/bao_2.4.4_Linux_x86_64.tar.gz
             sum: a02f6e3e710616ae2687592a65bcbd72989500686d505bbd35ec5402b2847923

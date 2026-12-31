@@ -189,7 +189,7 @@ class Case:
         if self.wanted == "upper-group":  # there, the rule never fits
             return "not certain" if not facts["bao"] and facts["version"] >= (2, 2) else "yes"
         if self.wanted == "patch":
-            return "yes" if facts["bao"] and facts["version"] >= (2, 6) else "no"
+            return "yes" if facts["bao"] and facts["version"] >= (2, 6, 1) else "no"
         if self.wanted == "yes" and "root" in self.policies:
             return "yes"
         return self.wanted if facts["plus"] or self.blind == "same" else self.blind
