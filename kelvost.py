@@ -214,15 +214,23 @@ class Server:
                 late.set()
                 for sock in line:
                     with contextlib.suppress(OSError):
-                        sock.shutdown(socket.SHUT_RDWR)
+                        socket.socket.shutdown(sock, socket.SHUT_RDWR)
 
             clock = threading.Timer(MOST_WAIT, stop)
             clock.daemon = True
             try:
                 if fresh:
-                    self.link.connect()
+                    sock = socket.create_connection((self.host, self.port), 60)
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    if self.secure:
+                        sock = self.context.wrap_socket(
+                            sock, server_hostname=self.host, do_handshake_on_connect=False
+                        )
+                    self.link.sock = sock
                 line.append(self.link.sock)
                 clock.start()
+                if fresh and self.secure:
+                    self.link.sock.do_handshake()
                 self.link.request(method, address, body, headers)
                 answer = self.link.getresponse()
                 text = answer.read(MOST_BYTES + 1)
@@ -353,6 +361,8 @@ class Server:
             return ()
         if status == 403:
             self.refused.add(path)
+        elif status != 200:
+            self.failed[path] = status
         if status != 200 or data is None:
             return None
         keys = data.get("keys")
@@ -1034,6 +1044,9 @@ class Search:
     def ask_server(self, paths):
         """What the given token may do on some paths. None if the server does not tell."""
         asked = self.own.asked
+        for path in paths:
+            if path != path.strip():  # the server would tell about the path without these spaces
+                asked[path] = frozenset({"root"}) if self.own.rights.root else None
         missing = [path for path in dict.fromkeys(paths) if path not in asked]
         for start in range(0, len(missing), 100):
             part = missing[start : start + 100]
@@ -1229,11 +1242,21 @@ class Search:
                 return (), False
         names = self.server.names(folder)
         if names is None:
+            self.expect_list(folder)
             return (), False
         if folder != "sys/policies/acl":
             # Some versions list import/ beside the transit keys, once a key was imported.
             names = tuple(name for name in names if name and "/" not in name)
         return names, self.whole_list(folder)
+
+    def expect_list(self, folder):
+        """Note an error if the server refused a list that the rules allow. The token may have expired."""
+        found = [self.own.rights.find(path) for path in (folder.rstrip("/"), folder.rstrip("/") + "/")]
+        if folder in self.server.refused and (
+            any(rule and certain and "list" in rule.caps for rule, certain in found)
+            and not any(rule and (rule.denies or rule.wrap or rule.extra) for rule, _ in found)
+        ):
+            self.server.failed[folder] = 403
 
     def whole_list(self, folder):
         """Whether a list has all names. OpenBao may leave some out, and only the policy says so."""
@@ -2709,11 +2732,7 @@ def kv_reach(search, mount, version):
         names = search.server.names(lists + folder)
         if names is None:
             refused.append(folder)
-            rule, certain = search.own.rights.find(lists + folder)
-            if lists + folder in search.server.refused and certain and rule and (
-                "list" in rule.caps and not rule.wrap and not rule.extra
-            ):
-                search.server.failed[lists + folder] = 403  # it may have expired in between
+            search.expect_list(lists + folder)
             continue
         whole = whole and search.whole_list(lists + folder)
         for name in names:
@@ -2857,9 +2876,13 @@ def examine(server, spend=False):
         server.uses = int(me["num_uses"])
     status, mounts = server.ask("GET", "sys/internal/ui/mounts")
     no_mounts = status != 200 or not mounts
+    if status != 200 and me:  # any token that is still valid gets these two answers
+        server.failed["sys/internal/ui/mounts"] = status
     if no_mounts:
         mounts = {}
     status, shown = server.ask("GET", "sys/internal/ui/resultant-acl")
+    if status != 200 and me:
+        server.failed["sys/internal/ui/resultant-acl"] = status
     fields = {"exact_paths", "glob_paths"}
     if status == 200 and shown is not None and not shown.get("root") and not fields <= set(shown):
         server.failed["sys/internal/ui/resultant-acl"] = status
@@ -2964,7 +2987,7 @@ def examine(server, spend=False):
     status, spaces = server.ask("GET", "sys/internal/ui/namespaces")
     for space in filter(None, (spaces or {}).get("keys") or () if status == 200 else ()):
         search.doubt(f"it has rights in the namespace {space}, which kelvost does not check")
-    if status == 0 or status >= 500:
+    if status not in (200, 404):  # the token may have expired in between
         search.doubt("it could not ask for namespaces")
     if enterprise and steps is None:
         search.doubt("this is an Enterprise version, on which kelvost was never tried")
@@ -3182,8 +3205,9 @@ def main(argv=None):
     server = Server(args.address, token, args.insecure, args.ca_cert)
     if not server.secure and server.host not in ("localhost", "127.0.0.1", "::1"):
         print("Warning: http:// sends the token unencrypted.", file=sys.stderr)
-    if os.environ.get("VAULT_NAMESPACE", "").strip("/") not in ("", "root"):
-        print("Warning: kelvost does not look into namespaces and ignores VAULT_NAMESPACE.", file=sys.stderr)
+    for name in "VAULT_NAMESPACE", "BAO_NAMESPACE":
+        if os.environ.get(name, "").strip("/") not in ("", "root"):
+            print(f"Warning: kelvost does not look into namespaces and ignores {name}.", file=sys.stderr)
     # Only for a person who waits at a terminal.
     note = threading.Timer(MOST_SILENCE, print, ["Still working. On a large server this can take some minutes."],
                            {"file": sys.stderr})  # fmt: skip

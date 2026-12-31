@@ -44,6 +44,8 @@ class Fake(kelvost.Server):
             return 200, {"sealed": False, "version": self.version, **self.seal}
         if path == "auth/token/lookup-self":
             return 200, self.me
+        if path == "sys/internal/ui/namespaces":
+            return 404, None
         if path == "sys/internal/ui/mounts":
             plugin = {"running_plugin_version": f"v1+builtin.{self.plugin}"}
             return 200, {
@@ -1112,6 +1114,16 @@ class Names(unittest.TestCase):
             )  # fmt: skip
             self.assertEqual(result["answer"], wanted)
 
+    def test_a_list_that_should_work(self):
+        """The names are missing then, so the report has to say why."""
+        server = Fake({"mine": rule("transit/keys", "list") + rule("transit/sign/*", "update")}, ["mine"])
+        server.mounts = {"transit/": {"type": "transit"}}
+        ask_ = server.ask
+        server.ask = lambda method, path, body=None: (
+            (403, None) if path == "transit/keys" else ask_(method, path, body)
+        )
+        self.assertEqual(kelvost.examine(server)["errors"], ["transit/keys"])
+
     def test_a_folder_beside_the_transit_keys(self):
         # Some versions list import/ there, once a key was imported.
         text = rule("transit/keys", "list") + rule("transit/decrypt/*", "update") + rule("transit/keys/*", "read")
@@ -1144,6 +1156,9 @@ class Names(unittest.TestCase):
             lambda _, path: (200, {"keys": ["team/"]}) if path == "sys/internal/ui/namespaces" else None,
         ):
             self.assertEqual(answer(change)["full_control"]["answer"], "not certain")
+        for status, wanted in (400, "not certain"), (403, "not certain"), (404, "no"):
+            report = answer(lambda _, path: (status, None) if path == "sys/internal/ui/namespaces" else None)
+            self.assertEqual(report["full_control"]["answer"], wanted)
         with self.assertRaisesRegex(kelvost.Failure, "sealed"):
             answer(lambda _, path: (200, {"sealed": True}) if path == "sys/seal-status" else None)
         with self.assertRaisesRegex(kelvost.Failure, "a few more times"):
