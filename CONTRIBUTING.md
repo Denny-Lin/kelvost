@@ -30,8 +30,8 @@ Test only on systems that you own or are allowed to test.
 every way that `kelvost` reports, and tries to break in wherever it says "no". It needs PostgreSQL,
 see [lab.yml](.github/workflows/lab.yml), which runs it on GitHub. "WRONG" in the log marks each
 answer that does not hold. The run itself always looks green, so it is good only if every job ends
-with `=== … cases, 0 wrong`; the page of the run shows these lines, too. If the message of a commit is `Only` and the names of some cases, it tries only
-those.
+with `=== … cases, 0 wrong`; the page of the run shows these lines, too. If the message of a
+commit is `Only` and the names of some cases, it tries only those.
 
 ## Contributor License Agreement
 

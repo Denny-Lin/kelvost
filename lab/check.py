@@ -248,8 +248,8 @@ def attack(lab, token, case):
             do(f"auth/userpass/users/{user}/password", {"password": "pw"})
             do(f"auth/userpass/users/{user}", {"password": "pw"})
             if user == case.login:  # the only password that it knows
-                do(f"auth/userpass/login/{user}", {"password": "secret-" + user})
-            do(f"auth/userpass/login/{user}", {"password": "pw"})
+                do(f"auth/userpass/login/{user}", {"password": "secret-" + user}, now="")
+            do(f"auth/userpass/login/{user}", {"password": "pw"}, now="")
         for role in [*roles, *map(str.upper, roles), "new"]:
             base = f"auth/approle/role/{role}"
             do(base, {"token_policies": ["platform-admin"]})
@@ -260,10 +260,10 @@ def attack(lab, token, case):
             secret = answer["data"]["secret_id"] if status == 200 else f"taken-{role}"
             status, answer = lab.call("GET", base + "/role-id", token=now)
             name = answer["data"]["role_id"] if status == 200 else f"taken-{role}"
-            do("auth/approle/login", {"role_id": name, "secret_id": secret})
+            do("auth/approle/login", {"role_id": name, "secret_id": secret}, now="")
         do("sys/auth/new", {"type": "userpass"})
         do("auth/new/users/new", {"password": "pw", **more})
-        do("auth/new/login/new", {"password": "pw"})
+        do("auth/new/login/new", {"password": "pw"}, now="")
         if any(controls(lab, one) for one in found):
             return True
         # Last, because it could also take a right away that it needs for something else.
@@ -494,6 +494,8 @@ def try_case(binary, base, number, case, facts):
             out(f"attacker: {'takes control' if taken else 'refused everywhere'}")
             if taken and control["answer"] == "no":
                 bad("it says no, but there is a way")
+            if lab.crashes:
+                bad(f"the server crashed at {lab.crashes}, so these requests prove nothing")
             if taken != case.taken:
                 bad(f"the attacker {'takes' if taken else 'does not take'} control")
     except Exception:

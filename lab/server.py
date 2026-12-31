@@ -80,7 +80,7 @@ disable_mlock = true
             [pathlib.Path(binary).resolve(), "server", f"-config={config}"],
             stdout=self.log, stderr=self.log, cwd=self.folder,
         )
-        self.root = None
+        self.root, self.crashes = None, []
         for _ in range(150):
             try:
                 self.call("GET", "sys/seal-status")
@@ -122,7 +122,7 @@ disable_mlock = true
             status, text = error.code, error.read()
         except http.client.RemoteDisconnected:  # a handler of the server crashed
             why = re.findall("panic serving.*", (self.folder / "server.log").read_text())[-1:]
-            print(f"NOTE in {self.folder.name}, {method} {path}: the server closed the connection {why}", flush=True)
+            self.crashes.append(f"{method} {path} {why}")
             return 0, {}
         return status, json.loads(text) if text else {}
 
