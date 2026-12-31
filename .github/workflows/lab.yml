@@ -4,6 +4,7 @@ name: Lab
 on:
   push:
     paths: [kelvost.py, "lab/**", .github/workflows/lab.yml]
+  workflow_dispatch:
 
 permissions:
   contents: read

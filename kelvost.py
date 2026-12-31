@@ -2177,6 +2177,8 @@ def examine(server, spend=False):
     status, spaces = server.ask("GET", "sys/internal/ui/namespaces")
     for space in filter(None, (spaces or {}).get("keys") or () if status == 200 else ()):
         search.doubt(f"it has rights in the namespace {space}, which kelvost does not check")
+    if status == 0 or status >= 500:
+        search.doubt("it could not ask for namespaces")
     if enterprise and steps is None:
         search.doubt("this is an Enterprise version, on which kelvost was never tried")
     if steps and server.uses is not None:
