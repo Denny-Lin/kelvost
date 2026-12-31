@@ -1152,6 +1152,10 @@ class Network(unittest.TestCase):
 
     def test_too_many_requests(self):
         good = (200, b'{"request_id": "r", "data": {"policy": "x"}}')
+        pauses = []
+        patch = unittest.mock.patch.object(kelvost.time, "sleep", pauses.append)
+        patch.start()
+        self.addCleanup(patch.stop)
         server, asked = self.serve([(429, b""), (429, b"slow down"), good])
         self.assertEqual(server.read("sys/policies/acl/a"), {"policy": "x"})
         self.assertEqual(len(asked), 3)
@@ -1159,6 +1163,80 @@ class Network(unittest.TestCase):
         with self.assertRaisesRegex(kelvost.Failure, "429"):
             server.read("sys/policies/acl/a")
         self.assertEqual(len(asked), 6)
+        # The server says 0 seconds, which must not use up all tries at once.
+        self.assertEqual(pauses, [1, 2, 1, 2, 4, 8, 16])
+
+    def test_the_token_stays_out_of_messages_and_of_free_requests(self):
+        seen = []
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+
+        def serve():
+            for answer in b"HTTP/1.1 404 x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", b"secret-token\r\n\r\n":
+                link, _ = listener.accept()
+                with link:
+                    seen.append(link.recv(5000))
+                    link.sendall(answer)
+
+        threading.Thread(target=serve, daemon=True).start()
+        server = kelvost.Server(f"http://127.0.0.1:{listener.getsockname()[1]}", "secret-token")
+        server.ask("POST", "sys/wrapping/lookup", {"token": "x"})
+        self.assertNotIn(b"X-Vault-Token", seen[0])
+        with self.assertRaises(kelvost.Failure) as caught:
+            server.ask("GET", "auth/token/lookup-self")
+        self.assertIn(b"X-Vault-Token", seen[1])
+        self.assertNotIn("secret-token", str(caught.exception))
+
+    def test_a_token_without_uses_left(self):
+        server, asked = self.serve([(200, b'{"request_id": "r", "data": {}}')])
+        server.uses = 1
+        self.assertEqual(server.ask("GET", "auth/token/lookup-self")[0], 200)
+        self.assertEqual(server.ask("GET", "auth/token/lookup-self"), (0, None))
+        self.assertEqual((len(asked), server.cut), (1, True))
+
+    def test_the_limits(self):
+        for name, ask in ("MOST_READS", "read"), ("MOST_LISTS", "names"):
+            server, asked = self.serve([(200, b'{"request_id": "r", "data": {"keys": []}}')])
+            server.kv = {"kv/": 1}
+            with unittest.mock.patch.object(kelvost, name, 3):
+                for number in range(5):
+                    getattr(server, ask)(f"sys/policies/acl/{number}" if ask == "read" else f"kv/{number}/")
+            self.assertEqual((len(asked), server.cut), (3, True))
+
+    def test_addresses(self):
+        for end in "", "/", "/v1", "/v1/", "/ui", "/ui/", "/ui/vault/secrets":
+            self.assertEqual(kelvost.Server("https://a.example:8200" + end, "t").base, "")
+        self.assertEqual(kelvost.Server("https://a.example/vault/ui/vault", "t").base, "/vault")
+        self.assertEqual(kelvost.Server("https://a.example/guide", "t").base, "/guide")
+
+    def test_what_comes_from_the_server_cannot_upset_the_terminal(self):
+        lists = {"kv/metadata/": ["a\x1b[2J\nFull control: no", "b\u202e"]}
+        report = kelvost.examine(Fake({"mine": rule("kv/metadata/*", "list")}, ["mine"], lists=lists))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            kelvost.show(report)
+        self.assertIn("a?[2J?Full control: no", out.getvalue())
+        self.assertNotIn("\x1b", out.getvalue())
+        self.assertNotIn("\u202e", out.getvalue())
+
+    def test_ctrl_c_and_warnings(self):
+        with unittest.mock.patch.object(kelvost, "main", side_effect=KeyboardInterrupt):
+            with self.assertRaises(SystemExit) as caught:
+                kelvost._run()
+        self.assertEqual(caught.exception.code, 130)
+        with unittest.mock.patch.multiple(kelvost, examine=lambda *_: None, show=lambda _: None), (
+            unittest.mock.patch.dict("os.environ", {"VAULT_TOKEN": "t", "VAULT_NAMESPACE": "team"})
+        ), contextlib.redirect_stderr(io.StringIO()) as out:  # fmt: skip
+            kelvost.main(["http://vault.example.com:8200"])
+        self.assertIn("unencrypted", out.getvalue())
+        self.assertIn("VAULT_NAMESPACE", out.getvalue())
+
+    def test_an_empty_policy_name(self):
+        """From a comma at the end of the list. The server shows it, but leaves it out at a login."""
+        text = rule("auth/userpass/users/amy", "read") + rule("auth/userpass/users/amy/password", "update") + SEE
+        reads = {"auth/userpass/users/amy": {"token_policies": ["admin", ""]}}
+        report = kelvost.examine(Fake({"mine": text, "admin": ADMIN}, ["mine"], reads))
+        self.assertNotEqual(report["full_control"]["answer"], "no")
+        self.assertEqual(kelvost.policies_of({"token_policies": ["", " A"]}), {"a", "default"})
 
     def test_an_error_page_of_a_proxy(self):
         """It says nothing about what is on the server, so it must not count as "nothing there"."""

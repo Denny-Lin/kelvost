@@ -47,7 +47,8 @@ lists that the server replaces: send those that are there already, too.
 The program ends with 0 if it could give an answer, whatever the answer is, with 1 if not (also if the
 address cannot be used), with 2 if the options are wrong, and with 130 after Ctrl+C.
 
-`kelvost` connects directly and does not use the proxy from `HTTPS_PROXY`.
+`kelvost` connects directly and does not use the proxy from `HTTPS_PROXY`. It cannot show a client
+certificate, so it does not work with a server that asks for one.
 
 ## JSON
 

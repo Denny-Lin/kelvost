@@ -304,6 +304,14 @@ def hidden_role(lab):
     lab.good("GET", "auth/approle/role/ci")
 
 
+def comma_role(lab):
+    """An AppRole with a comma at the end of its policies, which older servers keep as an empty name."""
+    lab.good("POST", "auth/approle/role/comma", {
+        "token_policies": "platform-admin,", "bind_secret_id": False, "token_bound_cidrs": ["127.0.0.0/8"],
+    })  # fmt: skip
+    lab.good("GET", "auth/approle/role/comma")
+
+
 def own_role(lab):
     """An AppRole that takes no secret ID and gives the policy of the case."""
     lab.good("POST", "auth/approle/role/own", {
@@ -806,6 +814,9 @@ ALL = [
          blind="same", taken=True),
     Case("prefix-user", "the same for users", want="not certain", blind="same", taken=True,
          text=rule("auth/userpass/users/ali*", "read", "update") + SEE + SEE_MFA),
+    Case("comma-role", "it may log in with an AppRole that has a comma at the end of its policies",
+         text=rule("auth/approle/role/comma", "read") + rule("auth/approle/role/comma/role-id", "read")
+         + SEE + SEE_MFA, setup=comma_role, want="yes", blind="same"),
     Case("approle-opened", "it may change an AppRole, but not get a secret ID", want="not certain",
          text=rule("auth/approle/role/platform/*", "read", "update") + rule("auth/approle/role/platform", "read")
          + rule("auth/approle/role/platform/secret-id", "deny")

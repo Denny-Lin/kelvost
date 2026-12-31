@@ -95,7 +95,7 @@ class Server:
             raise Failure("the port in the address is not valid") from None
         self.name = parts.netloc.rpartition("@")[2]
         self.base = parts.path.rstrip("/")
-        self.base = self.base[:-3] if self.base.endswith("/v1") else self.base
+        self.base = re.sub("/(v1|ui(/.*)?)$", "", self.base)  # as copied from a browser
         self.base = urllib.parse.quote(self.base, safe="/%")
         self.token = token
         self.context = None
@@ -292,7 +292,8 @@ class Server:
             if answer.status != 429 or wait is None:
                 break
             asked = answer.getheader("Retry-After", "")
-            time.sleep(min(int(asked), MOST_PAUSE) if re.fullmatch("[0-9]{1,9}", asked) else wait)
+            asked = int(asked) if re.fullmatch("[0-9]{1,9}", asked) else 0
+            time.sleep(min(max(asked, wait), MOST_PAUSE))  # OpenBao rounds down, often to 0
         if answer.status in (301, 302, 307, 308):
             try:
                 place = urllib.parse.urlsplit(answer.getheader("Location", ""))
@@ -1224,7 +1225,7 @@ class Search:
 
         `mine` is whether the token has the identity of the given one, and not one of its own.
         """
-        data = self.look("sys/policies/acl/" + name)
+        data = self.look("sys/policies/acl/" + name) if name else False
         if data is False:
             return Rights()
         if not data or not isinstance(data.get("policy"), str):
@@ -2471,7 +2472,9 @@ def label(names):
 def policies_of(info):
     """The policies that a login gives, from what the server says about a role or user."""
     names = info.get("token_policies") or info.get("policies") or ()
-    return {*names} | (set() if info.get("token_no_default_policy") else {"default"})
+    # A name can be empty, from a comma at the end of the list. The login leaves it out, too.
+    names = {name.strip().lower() for name in names} - {""}
+    return names | (set() if info.get("token_no_default_policy") else {"default"})
 
 
 def creates(info, tuned=""):
@@ -2845,7 +2848,10 @@ def examine(server, spend=False):
         rights.root or plus or (product == "Vault" and numbers >= (1, 21))
     )
     if shown is not None and not rights.complete:
-        facts["blind"] = "this server does not show it those of its own rules that contain a +"
+        facts["blind"] = (
+            "this server does not show it those of its own rules that contain a +" if version
+            else "the server hides its version, so nothing tells if it shows all rules"
+        )  # fmt: skip
     release = [int(part) for part in re.findall(r"\d+", version)[:3]]
     if product == "Vault":
         Rights.either_slash = release >= [2, 2, 2]
@@ -3119,6 +3125,8 @@ def main(argv=None):
     server = Server(args.address, token, args.insecure, args.ca_cert)
     if not server.secure and server.host not in ("localhost", "127.0.0.1", "::1"):
         print("Warning: http:// sends the token unencrypted.", file=sys.stderr)
+    if os.environ.get("VAULT_NAMESPACE", "").strip("/") not in ("", "root"):
+        print("Warning: kelvost does not look into namespaces and ignores VAULT_NAMESPACE.", file=sys.stderr)
     # Only for a person who waits at a terminal.
     note = threading.Timer(MOST_SILENCE, print, ["Still working. On a large server this can take some minutes."],
                            {"file": sys.stderr})  # fmt: skip
