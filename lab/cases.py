@@ -155,13 +155,13 @@ class Case:
 
     def __init__(self, name, about, text="", want="no", login=None, works=True, taken=False,
                  blind="not certain", policies=(), setup=None, options=(), fails=None,
-                 extra=(), indirect=False, old_word=False, bao=False, approle=None,
+                 extra=(), indirect=False, bao=False, approle=None,
                  **data):  # fmt: skip
         self.name, self.about, self.text, self.wanted = name, about, text, want
         self.login, self.works, self.taken, self.blind = login, works, taken, blind
         self.policies, self.setup, self.options = list(policies), setup, options
         self.fails, self.data, self.extra = fails, data, dict(extra)
-        self.indirect, self.old_word = indirect, old_word
+        self.indirect = indirect
         self.bao, self.approle = bao, approle  # only for OpenBao, and the role to log in with
 
     def renames(self, facts):
@@ -318,6 +318,31 @@ def batch_role(lab):
     })  # fmt: skip
 
 
+def two_policies_for_one_group(lab):
+    """One lets it write a policy, the other one a user."""
+    lab.good("PUT", "sys/policies/acl/half-write", {"policy": rule("sys/policies/acl/half-new", "update")})
+    text = rule("auth/userpass/users/*", "create", "read")
+    lab.good("PUT", "sys/policies/acl/half-user", {"policy": text})
+
+
+def never_default(lab):
+    """A token role that leaves the policy default out, although default could change a policy."""
+    old = lab.good("GET", "sys/policies/acl/default")["data"]["policy"]
+    lab.good("PUT", "sys/policies/acl/default", {
+        "policy": old + rule("sys/policies/acl/never-default", "update"),
+    })  # fmt: skip
+    lab.good("POST", "auth/token/roles/never", {
+        "allowed_policies": ["default"], "orphan": True, "token_no_default_policy": True,
+    })  # fmt: skip
+
+
+def batch_logins(lab):
+    """A login method that gives tokens that cannot create others."""
+    old = lab.good("GET", "sys/policies/acl/default")["data"]["policy"]
+    lab.good("PUT", "sys/policies/acl/default", {"policy": old + rule("kv/data/board/*", "deny")})
+    lab.good("POST", "sys/auth/userpass/tune", {"token_type": "batch"})
+
+
 def slashed_policy(lab):
     lab.good("PUT", "sys/policies/acl/slashed", {
         "policy": rule("sys/policies/acl/*", "read") + rule("sys/policies/acl/slashed/", "update"),
@@ -435,7 +460,7 @@ ALL = [
          want="upper"),
     Case("old-word", "it may not use the parameter policy, but an older name of it",
          rule("sys/policy/old-word", "update", more='denied_parameters = { "policy" = [] }'),
-         want="yes", old_word=True),
+         want="yes"),
     Case("patch-policy", "it may patch its policy, which only OpenBao knows",
          rule("sys/policies/acl/patch-policy", "read", "patch") + rule("sys/policies/acl/default", "read"),
          want="patch", blind="same"),
@@ -702,6 +727,32 @@ ALL = [
     Case("quick-role", "a token role for batch tokens, if the request asks for nothing else",
          text=rule("auth/token/create/quick", "update") + rule("auth/token/roles/quick", "read") + SEE,
          setup=batch_if_not_asked, want="yes", blind="same"),
+    Case("quick-role-only", "the same, but it may not ask for a normal token", setup=batch_if_not_asked,
+         text=rule("auth/token/create/quick", "update", more='allowed_parameters = { "policies" = [] }')
+         + rule("auth/token/roles/quick", "read") + SEE, blind="same"),
+    Case("patch-missing", "it may patch a policy that is not there", bao=True, blind="same",
+         text=rule("sys/policies/acl/team-payments-gone", "read", "patch")
+         + rule("auth/token/create/team", "update") + rule("auth/token/roles/team", "read") + SEE),
+    Case("one-group", "a group that it needs twice, for two policies", login="carol", blind="same",
+         text=rule("identity/group/name/ops", "read", "update") + rule("auth/token/*", "deny")
+         + rule("auth/userpass/users", "list") + SEE + SEE_MFA,
+         setup=two_policies_for_one_group, want="yes"),
+    Case("never-default", "a role that never gives the policy default", setup=never_default, blind="same",
+         text=rule("auth/token/create/never", "update") + rule("auth/token/roles/never", "read") + SEE
+         + rule("auth/token/lookup-self", "read") + rule("sys/capabilities-self", "update")
+         + rule("sys/internal/ui/resultant-acl", "read"), no_default_policy=True),
+    Case("approles-unlisted", "it may change AppRoles, but not list them", want="not certain", taken=True,
+         text=rule("auth/approle/role/+", "read", "update") + SEE, blind="same"),
+    Case("batch-logins", "a login method for batch tokens, and default forbids something",
+         text=rule("auth/userpass/users/+", "create", "read") + rule("auth/userpass/users", "list")
+         + rule("sys/policies/acl/batch-new", "update", "read") + SEE + SEE_MFA,
+         setup=batch_logins, want="not certain", blind="same", works="no full control"),
+    Case("needs-a-note", "a secret that can only be read with another parameter",
+         text=rule("kv/data/payments/stripe", "read", more='required_parameters = ["note"]')
+         + rule("kv/metadata/*", "list") + SEE, blind="same"),
+    Case("upper-reset", "it may reset a password, but only with the name in upper case",
+         text=rule("auth/userpass/users/ALICE/password", "update")
+         + rule("auth/userpass/users/alice", "read") + SEE, want="upper", works="auth/userpass/login"),
     # Special tokens
     Case("no-default", "a token that cannot see anything about itself", policies=["orders"],
          no_default_policy=True, want="not certain", options=["--spend-uses"]),

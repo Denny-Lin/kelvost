@@ -20,6 +20,7 @@ It is never an option, because other users of the computer could then see it.
 | `-k`, `--insecure` | accepts any certificate. Then anybody in between can read the token, so use it only in a test network |
 | `--spend-uses` | goes on with a token that can be used only a few more times, or that may not look itself up, so that nothing tells if it has a limit. Almost every request costs one use, and the server revokes the token after the last one |
 | `--json` | prints the result as JSON |
+| `--version` | prints the version of `kelvost` |
 
 ## Read the answer
 

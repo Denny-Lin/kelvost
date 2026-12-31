@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kelvost"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Find privilege escalation paths from one HashiCorp Vault or OpenBao token"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -29,6 +29,9 @@ kelvost = "kelvost:_run"
 
 [tool.setuptools]
 py-modules = ["kelvost"]
+
+[tool.setuptools.dynamic]
+version = { attr = "kelvost.__version__" }
 
 [tool.ruff]
 line-length = 100

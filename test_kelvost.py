@@ -4,6 +4,7 @@
 
 import contextlib
 import io
+import json
 import socket
 import threading
 import time
@@ -755,6 +756,78 @@ class Care(unittest.TestCase):
         server.texts = {"mine": policies["mine"], "admin": ADMIN}
         self.assertEqual(kelvost.examine(server)["full_control"]["answer"], "not certain")
 
+    def test_a_hidden_policy_without_sudo(self):
+        """It has a more exact rule than the policy default, and that one gives no sudo."""
+        policies = {
+            "mine": rule("auth/token/create", "create", "update") + rule("sys/policy/new", "update")
+            + rule("auth/token/create-orphan", "update"),
+            "default": rule("auth/token/*", "update", "sudo") + rule("sys/policies/acl/mine", "deny"),
+            "see": SEE,
+        }
+        steps = kelvost.examine(Fake(policies, ["default", "mine", "see"]))["full_control"]["steps"]
+        self.assertEqual(steps[0]["policy"], "default")  # with the other one, it would lose sudo
+
+    def test_a_patch_needs_a_policy_that_is_there(self):
+        text = rule("sys/policies/acl/ops", "read", "patch") + rule("auth/token/create", "update", "sudo")
+        text += rule("sys/policies/acl/mine", "read") + rule("sys/policies/acl/default", "read")
+        for more, wanted in ({}, "not certain"), ({"ops": ""}, "yes"):
+            server = Fake({"mine": text, "default": "", **more}, ["mine"], version="2.7.4", plugin="bao")
+            self.assertEqual(kelvost.examine(server)["full_control"]["answer"], wanted)
+
+    def test_the_same_group_twice(self):
+        """The second time would replace the policies from the first time."""
+        policies = {
+            "mine": rule("identity/group/name/ops", "read", "update") + rule("auth/token/*", "deny") + SEE
+            + rule("auth/userpass/users", "list") + rule("identity/mfa/login-enforcement", "list"),
+            "a": rule("sys/policies/acl/t", "update"), "default": "", "t": "",
+            "b": rule("auth/userpass/users/*", "create", "read"),
+        }  # fmt: skip
+        lists = {"auth/userpass/users": [], "identity/mfa/login-enforcement": []}
+        server = Fake(policies, ["mine"], {}, lists)
+        server.me.update({"entity_id": "e1", "type": "batch"})
+        steps = kelvost.examine(server)["full_control"]["steps"] or []
+        self.assertLess([step["do"] for step in steps].count("write_group"), 2)
+
+    def test_a_role_that_never_gives_default(self):
+        policies = {
+            "mine": rule("auth/token/create/ops", "update", "sudo") + rule("auth/token/roles/ops", "read") + SEE,
+            "default": rule("sys/policies/acl/mine", "update"),
+        }  # fmt: skip
+        for lists in {"disallowed_policies": ["x"]}, {"allowed_policies": ["default"]}, {}:
+            role = {"orphan": True, "token_no_default_policy": True, **lists}
+            server = Fake(policies, ["mine"], {"auth/token/roles/ops": role})
+            self.assertEqual(kelvost.examine(server)["full_control"]["answer"], "no")
+
+    def test_a_role_for_batch_tokens(self):
+        """It only says type=service if the rule lets this parameter through."""
+        role = {"allowed_policies": ["admin"], "orphan": True, "token_type": "default-batch"}
+        for more, service in ("", True), ('allowed_parameters = { "policies" = [] }', False):
+            text = rule("auth/token/create/ops", "update", more=more) + rule("auth/token/roles/ops", "read")
+            policies = {"mine": text + SEE, "admin": ADMIN, "default": ""}
+            step = kelvost.examine(Fake(policies, ["mine"], {"auth/token/roles/ops": role}))
+            step = step["full_control"]["steps"][0]
+            self.assertEqual((step["service"], "type=service" in step["text"]), (service, service))
+
+    def test_writing_approles_that_it_cannot_list(self):
+        text = rule("auth/approle/role/+", "read", "update") + rule("sys/policies/acl/t", "update") + SEE
+        result = kelvost.examine(Fake({"mine": text, "default": "", "t": ""}, ["mine"]))["full_control"]
+        self.assertEqual(result["answer"], "not certain")
+
+    def test_a_login_method_for_batch_tokens(self):
+        """Its tokens cannot create others, so what the policy default forbids stays forbidden."""
+        for kind, tuned, wanted in (
+            ("default", "", True), ("default", "batch", False), ("service", "batch", False),
+            ("batch", "service", True), ("default", "default-batch", False),
+            ("service", "default-batch", True), ("batch", "default-service", False),
+        ):  # fmt: skip
+            self.assertEqual(kelvost.creates({"token_type": kind}, tuned), wanted, (kind, tuned))
+
+    def test_a_read_that_requires_a_parameter(self):
+        """The server asks for it in a read, too."""
+        text = rule("kv/data/a", "read", more='required_parameters = ["note"]') + rule("kv/metadata/*", "list")
+        report = kelvost.examine(Fake({"mine": text + SEE}, ["mine"], lists={"kv/metadata/": ["a"]}))
+        self.assertIn("note", json.dumps(report["secrets"]))
+
     def test_an_added_policy_that_forbids(self):
         """One own policy is hidden, and the policy that a step adds takes rights away."""
         policies = {
@@ -766,6 +839,41 @@ class Care(unittest.TestCase):
         server = Fake(policies, ["mine", "hidden"], reads)
         server.me.update({"entity_id": "e1", "type": "batch"})
         self.assertEqual(kelvost.examine(server)["full_control"]["answer"], "not certain")
+
+    def test_many_roles_and_a_policy_default_that_it_cannot_see(self):
+        policies = {f"p{i}": rule(f"kv/data/t{i}/*", "read") for i in range(100)}
+        policies["mine"] = rule("auth/approle/role/*", "read", "update")
+        policies["mine"] += rule("auth/approle/role", "list") + rule("sys/policies/acl", "list")
+        reads = {f"auth/approle/role/r{i}": {"token_policies": [f"p{i}"]} for i in range(100)}
+        server = Fake(policies, ["mine"], reads, {"auth/approle/role": [f"r{i}" for i in range(100)]})
+        start = time.monotonic()
+        kelvost.examine(server)
+        self.assertLess(time.monotonic() - start, 30)
+        self.assertLess(len(server.asked), 130)  # one for each role, and few for the rights
+
+    def test_a_server_that_closes_after_each_answer(self):
+        """The time limit has to hold for every request, and a part of an answer is none."""
+        for late, wanted in (True, "did not finish"), (False, "IncompleteRead"):
+            listener = socket.create_server(("127.0.0.1", 0))
+            self.addCleanup(listener.close)
+
+            def serve(listener=listener, late=late):
+                for number in range(2 if late else 3):  # it tries a second time if the link breaks
+                    link, _ = listener.accept()
+                    with link, contextlib.suppress(OSError):
+                        link.recv(5000)
+                        link.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n")
+                        link.sendall(b"Content-Length: %d\r\n\r\n{}" % (500 if number else 2))
+                        while number and late:
+                            link.sendall(b" ")
+                            time.sleep(0.05)
+
+            threading.Thread(target=serve, daemon=True).start()
+            server = kelvost.Server(f"http://127.0.0.1:{listener.getsockname()[1]}", "secret")
+            with unittest.mock.patch.object(kelvost, "MOST_WAIT", 1):
+                server.ask("GET", "sys/seal-status")
+                with self.assertRaisesRegex(kelvost.Failure, wanted):
+                    server.ask("GET", "sys/seal-status")
 
     def test_many_roles(self):
         policies = {f"p{i}": rule(f"kv/data/t{i}/*", "read") for i in range(100)}

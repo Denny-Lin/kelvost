@@ -28,12 +28,15 @@ import threading
 import time
 import urllib.parse
 
+__version__ = "0.1.0"
+
 WRITES = ("create", "update", "patch")
 NOT_ASSIGNABLE = {"root", "response-wrapping", "control-group", "default-ceiling"}
 MOST_LISTS = 2000  # folders and other lists that it asks for in total
 MOST_READS = 2000  # policies, roles and users that it reads in total
 MOST_KEYS = 5000  # secrets that it looks at
-MOST_SECONDS = 120  # of computing, without the time that it waits for the server
+MOST_TOKENS = 50000  # that it follows
+MOST_SECONDS = 120  # of computing in the search, without the time that it waits for the server
 MOST_WAIT = 120  # seconds for one answer of the server
 MOST_BYTES = 64 * 1024 * 1024  # in one answer
 # What the default policy lets every token do. These rules take away nothing that matters.
@@ -46,6 +49,7 @@ FILL = ("new", "kelvost")  # names for something that does not exist yet
 
 SPELLING = "the server compares the name with the rules before it changes it to lower case"
 HIDDEN = "none of its policies has a limit that the server does not show"
+UNSEEN = "no policy that it cannot see takes these rights away"
 APPROVAL = "somebody else approves it"
 APPROVED = " (if somebody else approves it)"
 NO_MFA = "the login asks for no second factor"
@@ -57,7 +61,7 @@ class Failure(Exception):
 
 
 class TooLong(Exception):
-    """The search took too much computing."""
+    """The search took too much computing or memory."""
 
 
 # ---------------------------------------------------------------- the server
@@ -105,6 +109,7 @@ class Server:
         self.kv = {}  # path of a mount: 1 or 2
         self.engines = {}  # path of a mount: type
         self.logins = {}  # path of an auth method below auth/: type
+        self.tuned = {}  # path of an auth method: the type of the tokens that it gives
         self.sent = 0
         self.lists = 0
         self.reads = 0
@@ -198,16 +203,16 @@ class Server:
             headers["Content-Type"] = "application/json"
         address = self.base + "/v1/" + urllib.parse.quote(path, safe="/")
         for attempt in (1, 2):
-            fresh = self.link is None
-            if fresh:
+            if self.link is None:
                 if self.secure:
                     self.link = http.client.HTTPSConnection(
                         self.host, self.port, timeout=60, context=self.context
                     )
                 else:
                     self.link = http.client.HTTPConnection(self.host, self.port, timeout=60)
+            # If the server closes the connection after an answer, the link stays, but has no socket.
+            fresh = self.link.sock is None
             late = threading.Event()
-
             line = []
 
             def stop(line=line, late=late):
@@ -232,6 +237,8 @@ class Server:
                 if len(text) > MOST_BYTES:
                     self.link.close()
                     raise Failure(f"{self.name} sent an answer that is far too long")
+                if answer.length:
+                    raise http.client.IncompleteRead(b"")
                 break
             except ssl.SSLCertVerificationError as error:
                 raise Failure(
@@ -602,6 +609,9 @@ class Rights:
     def __init__(self, complete=True):
         self.rules = {}  # pattern: Rule
         self.vague = set()  # patterns that may be forbidden, depending on the login
+        # Pattern: what it gives. Such a rule may come from a policy that it cannot see, and then
+        # it takes away what a wider rule gives.
+        self.narrow = {}
         self.complete = complete  # whether these are all of them
         self.unfilled = False  # whether a rule is left out, because it has a name that is not known
         self.root = False
@@ -616,11 +626,19 @@ class Rights:
         result = Rights(self.complete and other.complete)
         result.root = self.root or other.root
         result.vague = self.vague | other.vague
+        result.narrow = {**self.narrow, **other.narrow}
         result.unfilled = self.unfilled or other.unfilled
         for source in (self, other):
             for pattern, rule in source.rules.items():
                 result.add(pattern, rule)
         return result
+
+    @functools.lru_cache(maxsize=20000)
+    def may_lack(self, cap, path):
+        """Whether a policy that it cannot see may take this right away."""
+        return path not in self.rules and any(
+            cap not in caps and rule_matches(pattern, path) for pattern, caps in self.narrow.items()
+        )
 
     def upper_denies(self, path):
         """Whether a rule that forbids something fits only without regard to upper and lower case."""
@@ -957,6 +975,16 @@ class Search:
                 asked[path] = None if caps is None else frozenset(caps)
         return [asked[path] for path in paths]
 
+    def ask_ahead(self, holder, *folders):
+        """Ask about many paths in few requests: (folder, names, what may follow a name)."""
+        if holder.own and not holder.rights.root:
+            paths = [folder + name + after for folder, names, ends in folders for name in names for after in ends]
+            found = ((path, *holder.rights.find(path)) for path in paths)
+            self.ask_server([
+                path for path, rule, certain in found
+                if rule or not certain or not holder.rights.complete
+            ])  # fmt: skip
+
     def may(self, holder, cap, path, data=None):
         """Whether a token may do something: False, or a tuple of conditions."""
         self.watch_time()
@@ -990,8 +1018,10 @@ class Search:
             conditions.append("no rule with another spelling or a name from the login forbids it")
         elif not certain and not holder.own:
             conditions.append("no rule with another spelling or a name from the login forbids it")
+        if not holder.own and certain and holder.rights.may_lack(cap, path):
+            conditions.append(UNSEEN)
         if data is None and cap not in WRITES:
-            refused = rule.extra or (rule.wrap and "a wrapped answer is enough")
+            refused = Rule(rule.caps, required=rule.required, wrap=rule.wrap, extra=rule.extra).refuses({})
         else:
             refused = rule.refuses(data or {})
             if self.server.renames and path.startswith("auth/") and {*TWINS} & {*(data or ())}:
@@ -1162,6 +1192,10 @@ class Search:
                             or rule.required or rule.wrap or rule.extra
                         )
                     }  # fmt: skip
+                    result.narrow.update(
+                        (pattern, rule.caps) for pattern, rule in rules
+                        if not pattern.startswith(ABOUT_ITSELF)
+                    )  # fmt: skip
                 else:
                     blind = True
             else:
@@ -1184,6 +1218,15 @@ class Search:
             found = self.can(holder, (cap, one, data))
             if found:
                 info = self.look(path)
+                if cap == "patch" and not info:  # it changes only what is there
+                    there = info is None and self.exists(path, self.listed("sys/policies/acl"))
+                    if there is False:
+                        continue
+                    if there is None:
+                        if not self.maybe:
+                            self.waiting = True
+                            return None
+                        found[1].append(f"the policy {name} exists")
                 if info and info.get("cas_required"):
                     if not self.maybe:
                         self.waiting = True
@@ -1250,7 +1293,10 @@ class Search:
         """Whether an entry has no setting that limits what it gives."""
         return not limits_of(info) and creates(info) and not any(
             info.get(key)
-            for key in ("disallowed_policies", "disallowed_policies_glob", "allowed_policies_glob")
+            for key in (
+                "disallowed_policies", "disallowed_policies_glob", "allowed_policies_glob",
+                "secret_id_bound_cidrs",
+            )
         )
 
     def ways(self, holder):
@@ -1303,6 +1349,7 @@ class Search:
         folder = "auth/token/roles"
         listed = self.listed(folder)
         roles = self.fill(holder, "auth/token/create/", known=listed[0])
+        self.ask_ahead(holder, ("auth/token/create/", roles, ("",)), (folder + "/", roles, ("",)))
         # A role that it writes itself allows every policy.
         for role in new_first(self.fill(holder, folder + "/", known=roles)):
             data = {"allowed_policies": ANY}
@@ -1336,7 +1383,7 @@ class Search:
                     more = {**write[1], "token_no_default_policy": True}
                     avoid = without_default("entry", self.can(holder, (*write[0][0][0], more)))
                 default = self.adds_default(f"{folder}/{role}", write[2])
-                yield Way(Choice(), make, base, True, default, avoid)
+                yield Way(Choice(denied=() if default else ["default"]), make, base, True, default, avoid)
                 break
         for role in roles:
             path = f"auth/token/create/{role}"
@@ -1359,24 +1406,29 @@ class Search:
                 self.doubt(f"the token role {role} can also give the rights of other entities")
             allowed = data.get("allowed_policies") or []
             globs = data.get("allowed_policies_glob") or []
-            denied = data.get("disallowed_policies") or []
+            denied = list(data.get("disallowed_policies") or [])
+            no_default = bool(data.get("token_no_default_policy"))  # also if the request names it
             denied_globs = data.get("disallowed_policies_glob") or []
             conditions = list(bare[1]) + limits_of(data)
-            if not data.get("token_no_default_policy") and (allowed or globs):
+            if not no_default and (allowed or globs):
                 allowed = allowed + ["default"]
             if allowed or globs or denied or denied_globs:
-                default = not data.get("token_no_default_policy") and not any(
+                default = not no_default and not any(
                     matches(pattern, "default", True) for pattern in denied + denied_globs
                 )
             else:
-                default = "default" in holder.direct or bool(self.can(holder, ("sudo", path, None)))
+                default = not no_default and (
+                    "default" in holder.direct or bool(self.can(holder, ("sudo", path, None)))
+                )
+            if no_default and (allowed or globs or denied or denied_globs):
+                denied.append("default")
             if allowed or globs:
                 choice = Choice(allowed=set(allowed), globs=globs, denied=denied + denied_globs)
             elif denied or denied_globs:
                 choice = Choice(denied=denied + denied_globs)
                 allowed = sorted(holder.direct)  # what it gives if the request names none
             elif self.can(holder, ("sudo", path, None)):
-                choice = Choice()
+                choice = Choice(denied=["default"] if no_default else ())
                 bare = (bare[0] + [Need("sudo", path)], bare[1])
             elif not self.forbidden(holder):
                 continue
@@ -1385,16 +1437,27 @@ class Search:
                 continue
             else:
                 allowed = sorted(holder.direct)
-                choice = Choice(allowed=set(allowed), subset=True)
+                choice = Choice(allowed=set(allowed) - ({"default"} if no_default else set()), subset=True)
             if not found:
                 # Without naming policies, the token gets all that the role allows by name.
                 if data.get("allowed_policies") or globs:
                     allowed = [name for name in allowed if name != "default" or choice.takes(name)]
-                if not allowed or not all(map(choice.takes, allowed)):
+                # The server compares them with what the role forbids before it takes default away.
+                wrong = any(
+                    matches(pattern, name, True) for name in allowed
+                    for pattern in (*(data.get("disallowed_policies") or ()), *denied_globs)
+                )
+                allowed = [name for name in allowed if not (no_default and name == "default")]
+                if not allowed or wrong or not all(map(choice.takes, allowed)):
                     continue
                 choice = Choice(fixed=allowed)
 
+            batch = str(data.get("token_type")) in ("batch", "default-batch")
             asks = data.get("token_type") == "default-batch"  # it has to ask for a normal token
+            if asks:
+                kind = self.can(holder, ("update", path, {**({"policies": ANY} if found else {}), "type": ANY}))
+                asks, batch = bool(kind), not kind
+                conditions += kind[1] if kind else []
 
             def make(name, role=role, needs=bare[0], conditions=conditions, found=found, asks=asks):
                 text = f"create a token with the policy {name} from the token role {role}"
@@ -1404,12 +1467,7 @@ class Search:
                 )  # fmt: skip
 
             orphan = bool(data.get("orphan"))
-            batch = str(data.get("token_type")) in ("batch", "default-batch")
-            if data.get("token_type") == "default-batch":
-                kind = self.can(holder, ("update", path, {**({"policies": ANY} if found else {}), "type": ANY}))
-                batch = not kind
             base = "clean" if orphan or not holder.entity else "entity"
-            asks = asks and not batch
             more = {**({"policies": ANY} if found else {}), "no_default_policy": True}
             more.update({"type": ANY} if asks else {})
             avoid = without_default("request", self.can(holder, ("update", path, more)))
@@ -1567,6 +1625,7 @@ class Search:
         folder = mount + "users"
         listed = self.listed(folder)
         names = new_first(self.fill(holder, folder + "/", known=listed[0]))
+        self.ask_ahead(holder, (folder + "/", names, ("", "/password", "/policies")))
         written = False
         for user in names:
             path = f"{folder}/{user}"
@@ -1589,7 +1648,8 @@ class Search:
 
                 more = {**found[1], "token_no_default_policy": True}
                 avoid = without_default("entry", self.can(holder, (*needs[0], more)))
-                yield Way(Choice(), make, "clean", True, self.adds_default(path, found[2]), avoid)
+                new = creates(found[2] is not False and self.look(path) or {}, self.server.tuned.get(mount))
+                yield Way(Choice(), make, "clean", new, self.adds_default(path, found[2]), avoid)
         users = self.fill(holder, folder + "/", "/password", listed[0])
         myself = self.me["login"][1] if self.me["login"][0] == mount else None
         for user in dict.fromkeys(map(str.lower, [*users, *names, *([myself] if myself else ())])):
@@ -1614,7 +1674,9 @@ class Search:
             if user != myself and (user not in FILL or user in listed[0]):
                 self.joins(f"the user {user}", mount)
             needs, conditions = reset
-            conditions = conditions + login + limits_of(info or {})
+            conditions = conditions + login + (
+                limits_of(info) if info else [f"the user {user} exists, without a limit"]
+            )
             give = self.can(
                 holder, ("update", f"{folder}/{user}/policies", {"token_policies": ANY})
             ) or self.can(holder, ("update", f"{folder}/{user}/policies", {"policies": ANY}))
@@ -1640,7 +1702,8 @@ class Search:
                 more = {"token_no_default_policy": True}
                 avoid = without_default("entry", self.can(holder, ("update", f"{folder}/{user}", more)))
                 default = not (info or {}).get("token_no_default_policy")
-                yield Way(Choice(), make, "clean", True, default, avoid)
+                new = creates(info or {}, self.server.tuned.get(mount))
+                yield Way(Choice(), make, "clean", new, default, avoid)
                 continue
             if info is None:
                 if user in FILL and user not in listed[0]:
@@ -1660,8 +1723,10 @@ class Search:
         folder = mount + "role"
         listed = self.listed(folder)
         known = dict.fromkeys(listed[0])
-        for after in ("", "/secret-id", "/custom-secret-id", "/policies", "/role-id"):
+        ends = ("", "/secret-id", "/custom-secret-id", "/policies", "/role-id")
+        for after in ends:
             known.update(dict.fromkeys(self.fill(holder, folder + "/", after, listed[0])))
+        self.ask_ahead(holder, (folder + "/", dict.fromkeys(map(str.lower, known)), ends))
         written = False
         for role in new_first(dict.fromkeys(map(str.lower, known))):
             path = f"{folder}/{role}"
@@ -1672,19 +1737,24 @@ class Search:
             if found and login is not None:
                 written = True
 
-                def make(name, role=role, needs=found[0][0], all_=found[0][1] + login):
+                word = "token_policies" if "token_policies" in found[1] else "policies"
+
+                def make(name, role=role, needs=found[0][0], all_=found[0][1] + login, word=word):
                     text = (
-                        f"write the AppRole {role} at {mount[:-1]} with the policy {name}, "
+                        f"write the AppRole {role} at {mount[:-1]} with the policy {name}"
+                        f"{'' if word == 'token_policies' else ' (as policies, not token_policies)'}, "
                         "bind_secret_id=false, token_bound_cidrs=0.0.0.0/0,::/0 and a role ID of its own, "
                         "and log in with it"
                     )
                     return Step(
-                        "write_approle", text, needs, all_, mount=mount, role=role, policy=name
-                    )
+                        "write_approle", text, needs, all_, mount=mount, role=role, policy=name,
+                        parameter=word,
+                    )  # fmt: skip
 
                 more = {**found[1], "token_no_default_policy": True}
                 avoid = without_default("entry", self.can(holder, (*found[0][0][0], more)))
-                yield Way(Choice(), make, "clean", True, self.adds_default(path, found[2]), avoid)
+                new = creates(found[2] is not False and self.look(path) or {}, self.server.tuned.get(mount))
+                yield Way(Choice(), make, "clean", new, self.adds_default(path, found[2]), avoid)
             yield from self.approle_in(holder, mount, role, listed)
 
     def approle_in(self, holder, mount, role, listed):
@@ -1693,12 +1763,13 @@ class Search:
         info = self.look(path)
         if info is False and role in FILL and not listed[1]:
             if any(
-                self.can(holder, (cap, f"{path}/{name}", data))
+                self.can(holder, (cap, path + name, data))
                 for cap, name, data in (
-                    ("update", "secret-id", {}),
-                    ("update", "custom-secret-id", {"secret_id": ANY}),
-                    ("read", "role-id", None),
-                    ("update", "role-id", {"role_id": ANY}),
+                    ("update", "", {}),
+                    ("update", "/secret-id", {}),
+                    ("update", "/custom-secret-id", {"secret_id": ANY}),
+                    ("read", "/role-id", None),
+                    ("update", "/role-id", {"role_id": ANY}),
                 )
             ):
                 self.doubt(f"it can use the AppRoles at {mount[:-1]}, but not see which there are")
@@ -1746,7 +1817,7 @@ class Search:
         login = self.login(mount, True)
         if login is None:
             return
-        conditions += login + limits_of(info or {})
+        conditions += login + (limits_of(info) if info else [f"the AppRole {role} exists, without a limit"])
         if info and info.get("secret_id_bound_cidrs"):
             conditions.append("it connects from " + " or ".join(map(str, info["secret_id_bound_cidrs"])))
         if self.me["login"] != (mount, role) and (role not in FILL or role in listed[0]):
@@ -1768,7 +1839,8 @@ class Search:
                 more = {"token_no_default_policy": True}
                 avoid = without_default("entry", self.can(holder, ("update", path, more)))
                 default = not (info or {}).get("token_no_default_policy")
-                yield Way(Choice(), make, "clean", True, default, avoid)
+                new = creates(info or {}, self.server.tuned.get(mount))
+                yield Way(Choice(), make, "clean", new, default, avoid)
                 return
         if info is None:
             self.doubt(f"it can log in with the AppRole {role} at {mount[:-1]}, but not see its rights")
@@ -1822,7 +1894,7 @@ class Search:
         self.holders = [Several(before), *before] if before else [self.own]
         self.tried = set()  # the tokens that were tried with all policies so far
         self.offered, self.names_to_write = {}, {}
-        seen = {(self.own.policies, "own", True, False, None)}
+        seen = {(self.own.policies, "own", True, False, False)}
         carriers = []  # (token, way), without a way for the policies that the token has
         for holder in self.holders:  # the list grows while it is read
             ways = list(self.ways(holder))
@@ -1836,8 +1908,9 @@ class Search:
             for way in ways:
                 self.watch_time()
                 for names in self.offers(way):
-                    useful = way.default and way.avoid and self.narrows(names - {"default"})
-                    rest = (way.default, way.avoid if useful else None)
+                    useful = bool(way.default and way.avoid) and self.narrows(names - {"default"})
+                    # Not which user or role it is, or there would be a token for each of them.
+                    rest = (way.default, useful and (way.avoid[0], bool(way.avoid[2])))
                     if {(names, way.base, way.creates, *rest), (names, way.base, True, *rest)} & seen:
                         continue
                     seen.add((names, way.base, way.creates, *rest))
@@ -1927,7 +2000,9 @@ class Search:
             if not self.maybe:
                 self.waiting = True
                 return
-            step.conditions += ("no policy that it cannot see takes these rights away",)
+            step.conditions += (UNSEEN,)
+        if len(self.holders) >= MOST_TOKENS:
+            raise TooLong
         # The server no longer has to be asked about these, so they are complete in themselves.
         self.holders.append(
             Holder(rights, names, holder, step, way.base != "clean", way.creates, direct, added)
@@ -1991,6 +2066,8 @@ class Search:
                             small = tokens(rule_pattern.lower().rstrip("/"))
                             path = meet(small, tuple(before) + pattern, word)
                             names[path and path[len(before) :].rstrip("/")] = None
+        if self.server.patches and any("patch" in rule.caps for rule in writer.rights.rules.values()):
+            names.update(dict.fromkeys((*self.listed("sys/policies/acl")[0], *sorted(self.own.policies))))
         fine = [
             name for name in names
             if name and name == name.lower() and choice.takes(name)
@@ -2022,18 +2099,22 @@ class Search:
             blind = not (way or holder.own) or not self.own.policies.issuperset(hidden)
         creates = way.creates if way else holder.creates
         if blind:
-            return ("no policy that it cannot see takes these rights away",)
+            return (UNSEEN,)
         for path in ("auth/token/create", "auth/token/create-orphan") if creates else ():
             rule, certain = others.find(path)
             if rule is None:
                 certain = not any(rule_matches(pattern, path) for pattern in others.vague)
             if certain and not (rule and (rule.denies or rule.denied or rule.wrap or rule.extra)):
                 return ()
-        denies = sorted({pattern for pattern, rule in others.rules.items() if rule.denies})
+        # The same goes for limits on the parameters, and for a wrapped answer.
+        denies = sorted({
+            pattern for pattern, rule in others.rules.items()
+            if rule.denies or rule.denied or rule.required or rule.wrap or rule.extra
+        })  # fmt: skip
         denies += sorted(others.vague)
         if not denies and not creates:
             return ()
-        what = f", which forbid {shorten(denies, 3)}," if denies else ""
+        what = f", which forbid or limit {shorten(denies, 3)}," if denies else ""
         return (f"its other policies{what} leave enough",)
 
     def plan(self, writer, holder, way, name, write, way_first=False):
@@ -2053,10 +2134,12 @@ class Search:
             fine = fine and self.still(step, token, entity - token.added) and (
                 self.write_again(step, token, written)
             )
-            place = step.entry()
+            place = step.entry() or self.group_of(step)
+            if step.do in ("write_group", "join_group") and place in written and step.details.get("sets", True):
+                fine = False  # this would replace the policies from before
             if step.do in ("use_token_role", "use_approle", "reset_password") and place in written:
                 fine = False  # it no longer gives what it gave before
-            if step.do.startswith(("write_", "take_")) and place:
+            if step.do.startswith(("write_", "take_", "join_")) and place:
                 written.add(place)
             if step.do in OWN:
                 entity |= result.added if result else gained
@@ -2093,7 +2176,10 @@ class Search:
                 "the given token"
             )
             text = f"change the policy {name}, which {owner} has, so that it allows everything"
-        add(Step("write_policy", text, *write, policy=name), writer)
+        need = write[0][0]
+        word = "policy" if self.can(writer, (need.cap, need.path, {"policy": ANY})) else "rules"
+        text += "" if word == "policy" else " (with the parameter rules, not policy)"
+        add(Step("write_policy", text, *write, policy=name, parameter=word), writer)
         if not way:
             bare, gives = False, number[id(holder)]
         elif not way_first:
@@ -2101,6 +2187,13 @@ class Search:
         steps[-1]["full_control"] = gives  # the token that has it after the last step
         steps[-1]["conditions"] += self.barrier(holder, way, name, bare, entity)
         return steps if fine else None
+
+    def group_of(self, step):
+        """The same for two steps that change the same group, None if it is about no group."""
+        path = step.details.get("path")
+        if step.do not in ("write_group", "join_group") or path == "identity/group":
+            return None  # without a name in the path, it can make as many as it likes
+        return "group " + str((self.look(path) or {}).get("id") or path)
 
     def still(self, step, token, more):
         """Whether a token has the rights for a step, now that its entity has `more` policies."""
@@ -2258,9 +2351,17 @@ def policies_of(info):
     return {*names} | (set() if info.get("token_no_default_policy") else {"default"})
 
 
-def creates(info):
-    """Whether the tokens of a role or user can create other tokens."""
-    return not info.get("token_num_uses") and "batch" not in str(info.get("token_type"))
+def creates(info, tuned=""):
+    """Whether the tokens of a role or user can create other tokens.
+
+    `tuned` is the type of token that the login method is set to.
+    """
+    kind = str(info.get("token_type") or "default")
+    if tuned in ("service", "batch"):
+        kind = tuned
+    elif tuned == "default-batch":
+        kind = "batch" if kind in ("default", "default-batch") else kind
+    return not info.get("token_num_uses") and "batch" not in kind
 
 
 def limits_of(info):
@@ -2466,6 +2567,8 @@ def kv_reach(search, mount, version):
             if "root" in may or may & set(some):
                 # The rule asks for a wrapped answer, so a plain request is refused.
                 end = " (only wrapped)" if rule and rule.wrap else ""
+                if rule and rule.required:
+                    end += f" (only if the request names {', '.join(sorted(rule.required))})"
                 can.append(word + (APPROVED if rule and rule.extra == APPROVAL else end))
         found.append({"name": key, "can": list(dict.fromkeys(can))})
     complete = "" in seen and not refused and not search.server.cut and whole
@@ -2574,6 +2677,7 @@ def examine(server, spend=False):
             server.kv[path] = 2 if two else 1
     for path, info in mounts["auth"].items():
         server.logins[path] = info.get("type")
+        server.tuned["auth/" + path] = str(table_of(info.get("config")).get("token_type") or "")
 
     known = me or {}
     entity = known.get("entity_id") or ""
@@ -2623,6 +2727,8 @@ def examine(server, spend=False):
                 facts["names"]["identity.entity.name"] = info.get("name") or ""
                 for key, value in (info.get("metadata") or {}).items():
                     facts["names"]["identity.entity.metadata." + key] = value
+        if product != "Vault":  # OpenBao fills in no name that could change what a rule means
+            facts["names"] = {key: value for key, value in facts["names"].items() if not {*"/*+"} & {*str(value)}}
         own_texts(search, rights, shown is not None and bool(policies))
         search.hides_limits = enterprise or (
             not facts.get("texts")
@@ -2838,6 +2944,7 @@ def main(argv=None):
         help="go on with a token that can be used only a few more times, or that may not look itself up",
     )
     parser.add_argument("--json", action="store_true", help="print the result as JSON")
+    parser.add_argument("--version", action="version", version=f"kelvost {__version__}")
     args = parser.parse_args(argv)
     # The token is never an argument, because others could see it in the list of processes.
     token = os.environ.get("VAULT_TOKEN") or os.environ.get("BAO_TOKEN")
