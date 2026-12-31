@@ -313,6 +313,7 @@ def slashed_policy(lab):
     lab.good("PUT", "sys/policies/acl/slashed", {
         "policy": rule("sys/policies/acl/*", "read") + rule("sys/policies/acl/slashed/", "update"),
     })  # fmt: skip
+    lab.good("POST", "auth/token/roles/slashed", {"allowed_policies": ["slashed"], "orphan": True})
 
 
 def glob_role(lab):
@@ -480,7 +481,8 @@ ALL = [
          text=rule("auth/token/create/batch", "update") + rule("auth/token/roles/batch", "read")
          + rule("auth/token/roles", "list") + SEE, want="not certain", blind="same", taken=True),
     Case("end-slash", "a rule with a slash at the end next to a wide one", setup=slashed_policy,
-         text=rule("auth/token/create", "update", "sudo") + rule("sys/policies/acl/slashed", "read")
+         text=rule("auth/token/create/slashed", "update") + rule("auth/token/roles/slashed", "read")
+         + rule("auth/token/roles", "list") + rule("sys/policies/acl/slashed", "read")
          + rule("sys/policies/acl/default", "read") + rule("sys/policies/acl/end-slash", "read"),
          want="not certain", blind="same"),
     # Identity
