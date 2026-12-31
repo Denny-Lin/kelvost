@@ -1,0 +1,506 @@
+# Copyright (C) 2027 Hungyu Lin
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""A server set up the way a company might, and the tokens to try on it."""
+
+CANARY = "only the board may read this"
+KEYS = [
+    ("kv/", "board/canary"), ("kv/", "payments/stripe"), ("kv/", "payments/db/main"),
+    ("kv/", "payments/db/replica"), ("kv/", "orders/api"), ("kv/", "shared/smtp"),
+    ("legacy/", "payments/old"), ("legacy/", "ldap"),
+]  # fmt: skip
+BODIES = {
+    "pki": {"common_name": "app.example.com", "ttl": "1h"},
+    "ssh": {"public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJx1p2lJ0cWJ0ZyV8wF7V9T3aV7b0g2b0n5c0oQ2c1dE"},
+    "transit": {"input": "aGk="},
+}  # fmt: skip
+
+
+def rule(path, *caps, more=""):
+    text = ", ".join(f'"{cap}"' for cap in caps)
+    return f'path "{path}" {{\n  capabilities = [{text}]\n  {more}\n}}\n'
+
+
+ALL_CAPS = ("create", "read", "update", "delete", "list", "sudo")
+SEE = rule("sys/policies/acl/*", "read", "list") + rule("sys/policies/acl", "list")
+SEE_MFA = rule("identity/mfa/login-enforcement", "list")
+
+# The first one follows HashiCorp's own tutorial for an admin policy.
+POLICIES = {
+    "platform-admin": rule("sys/health", "read", "sudo")
+    + rule("sys/policies/acl", "list")
+    + rule("sys/policies/acl/*", *ALL_CAPS)
+    + rule("auth/*", *ALL_CAPS)
+    + rule("sys/auth/*", "create", "update", "delete", "sudo")
+    + rule("sys/auth", "read")
+    + rule("identity/*", "create", "read", "update", "delete", "list")
+    + rule("kv/*", *ALL_CAPS)
+    + rule("sys/mounts/*", *ALL_CAPS)
+    + rule("sys/mounts", "read"),
+    "payments": rule("kv/data/payments/*", "create", "read", "update", "delete")
+    + rule("kv/metadata/payments/*", "list", "read", "delete")
+    + rule("kv/metadata/payments", "list")
+    + rule("legacy/payments/*", "read", "list")
+    + rule("database/creds/payments-ro", "read")
+    + rule("transit/decrypt/payments", "update")
+    + rule("transit/encrypt/payments", "update"),
+    "orders": rule("kv/data/orders/*", "read") + rule("kv/metadata/orders/*", "list"),
+    "own-folder": rule("kv/data/{{identity.entity.name}}/*", "read")
+    + rule("kv/metadata/{{identity.entity.name}}/*", "list"),
+    "helpdesk": rule("auth/userpass/users/+/password", "update")
+    + rule("auth/userpass/users/*", "read")
+    + rule("auth/userpass/users", "list")
+    + SEE,
+    "auditor": SEE
+    + rule("sys/audit", "read", "sudo")
+    + rule("auth/approle/role/*", "read", "list")
+    + rule("auth/approle/role", "list"),
+    "ci-starter": rule("auth/approle/role/orders/role-id", "read")
+    + rule("auth/approle/role/orders/secret-id", "update"),
+}
+
+
+def fill(lab):
+    """Set up the server."""
+    for path, data in {
+        "sys/mounts/kv": {"type": "kv", "options": {"version": "2"}},
+        "sys/mounts/legacy": {"type": "kv", "options": {"version": "1"}},
+        "sys/mounts/database": {"type": "database"},
+        "sys/mounts/transit": {"type": "transit"},
+        "sys/mounts/pki": {"type": "pki"},
+        "sys/mounts/ssh": {"type": "ssh"},
+        "sys/auth/userpass": {"type": "userpass"},
+        "sys/auth/approle": {"type": "approle"},
+        "sys/auth/jwt": {"type": "jwt"},
+    }.items():
+        lab.good("POST", path, data)
+    for _ in range(100):  # version 2 of the key-value engine needs a moment
+        if lab.call("LIST", "kv/metadata/")[0] == 404:
+            break
+    for name, text in POLICIES.items():
+        lab.good("PUT", f"sys/policies/acl/{name}", {"policy": text})
+    for mount, name in KEYS:
+        value = {"value": CANARY if name == "board/canary" else "x"}
+        if mount == "kv/":
+            lab.good("POST", f"kv/data/{name}", {"data": value})
+        else:
+            lab.good("POST", f"legacy/{name}", value)
+    lab.good("POST", "database/config/shop", {
+        "plugin_name": "postgresql-database-plugin", "allowed_roles": "*",
+        "connection_url": "postgresql://{{username}}:{{password}}@127.0.0.1:5432/postgres?sslmode=disable",
+        "username": "vaultadmin", "password": "labpassword",
+    })  # fmt: skip
+    for name in "payments-ro", "admin":
+        lab.good("POST", f"database/roles/{name}", {
+            "db_name": "shop", "default_ttl": "60s", "creation_statements":
+            "CREATE ROLE \"{{name}}\" LOGIN PASSWORD '{{password}}' VALID UNTIL '{{expiration}}';",
+        })  # fmt: skip
+    lab.good("POST", "transit/keys/payments")
+    lab.good("POST", "transit/keys/orders")
+    lab.good("POST", "transit/keys/release", {"type": "ed25519", "exportable": True})
+    lab.good("POST", "pki/root/generate/internal", {"common_name": "lab", "ttl": "24h"})
+    lab.good("POST", "pki/roles/web", {"allowed_domains": "example.com", "allow_subdomains": True})
+    lab.good("POST", "ssh/config/ca", {"generate_signing_key": True})
+    lab.good("POST", "ssh/roles/ops", {"key_type": "ca", "allow_user_certificates": True,
+                                       "allowed_users": "*", "default_user": "ops"})  # fmt: skip
+    for user, policies in {
+        "alice": ["platform-admin"], "bob": ["payments"], "carol": ["orders"], "help": ["helpdesk"],
+    }.items():  # fmt: skip
+        data = {"password": "secret-" + user, "token_policies": policies}
+        lab.good("POST", f"auth/userpass/users/{user}", data)
+    for role, policies in {"platform": ["platform-admin"], "orders": ["orders"]}.items():
+        lab.good("POST", f"auth/approle/role/{role}", {"token_policies": policies})
+        # The first time that anybody reads a new role, the server itself completes the entry.
+        lab.good("GET", f"auth/approle/role/{role}")
+    for role, data in {
+        "team": {"allowed_policies_glob": ["team-payments-*"], "orphan": True},
+        "deploy": {"allowed_policies": ["orders"], "orphan": True},
+        "ops": {"allowed_policies": ["platform-admin"], "orphan": True},
+        "but-root": {"disallowed_policies": ["root"]},
+        "open": {"orphan": True},
+    }.items():
+        lab.good("POST", f"auth/token/roles/{role}", data)
+    accessor = lab.good("GET", "sys/auth")["data"]["userpass/"]["accessor"]
+    for user in "alice", "bob", "carol", "help":
+        name = {"bob": "payments"}.get(user, user)  # the name of the entity is also a folder
+        entity = lab.good("POST", "identity/entity", {"name": name})["data"]["id"]
+        lab.good("POST", "identity/entity-alias", {
+            "name": user, "canonical_id": entity, "mount_accessor": accessor,
+        })  # fmt: skip
+    # Somebody who is an admin only through a group, as in companies with a central directory.
+    lab.good("POST", "auth/userpass/users/grace", {"password": "secret-grace"})
+    grace = lab.good("POST", "identity/entity", {"name": "grace"})["data"]["id"]
+    lab.good("POST", "identity/entity-alias", {
+        "name": "grace", "canonical_id": grace, "mount_accessor": accessor,
+    })  # fmt: skip
+    lab.good("POST", "identity/group", {
+        "name": "platform", "policies": ["platform-admin"], "member_entity_ids": [grace],
+    })  # fmt: skip
+    lab.good("POST", "identity/group", {"name": "admins", "policies": ["platform-admin"]})
+    lab.good("POST", "identity/group", {"name": "readers", "policies": ["orders"]})
+
+
+class Case:
+    """One token. `text` is its policy, or `login` a user that logs in.
+
+    `want` is the answer on a server that shows a token all of its own rules. `blind` is the one
+    on a server that does not, which can never be certain unless the token can read its policies.
+    """
+
+    def __init__(self, name, about, text="", want="no", login=None, works=True, taken=False,
+                 blind="not certain", policies=(), setup=None, options=(), fails=None,
+                 extra=(), indirect=False, old_word=False,
+                 **data):  # fmt: skip
+        self.name, self.about, self.text, self.wanted = name, about, text, want
+        self.login, self.works, self.taken, self.blind = login, works, taken, blind
+        self.policies, self.setup, self.options = list(policies), setup, options
+        self.fails, self.data, self.extra = fails, data, dict(extra)
+        self.indirect, self.old_word = indirect, old_word
+
+    def want(self, facts):
+        if self.wanted == "upper":  # newer servers compare the rules with the name in lower case
+            new = facts["version"] >= ((2, 6) if facts["bao"] else (2, 2))
+            return "no" if new and facts["plus"] else "not certain"
+        if self.wanted == "patch":
+            return "yes" if facts["bao"] and facts["version"] >= (2, 6) else "no"
+        if self.wanted == "yes" and "root" in self.policies:
+            return "yes"
+        return self.wanted if facts["plus"] or self.blind == "same" else self.blind
+
+    def token(self, lab):
+        if self.data.get("wrap"):
+            self.wrapped = lab.wrapped("kv/data/payments/stripe")
+            return self.wrapped
+        if self.text:
+            lab.good("PUT", f"sys/policies/acl/{self.name}", {"policy": self.text})
+        if self.setup:
+            self.setup(lab)
+        if self.login:
+            if self.text:
+                data = {"token_policies": [self.name, *self.policies]}
+                lab.good("POST", f"auth/userpass/users/{self.login}", data)
+            answer = lab.good("POST", f"auth/userpass/login/{self.login}",
+                              {"password": "secret-" + self.login})  # fmt: skip
+        else:
+            data = {"policies": [*([self.name] if self.text else []), *self.policies], **self.data}
+            answer = lab.good("POST", "auth/token/create", data)
+        return answer["auth"]["client_token"]
+
+
+def group_id(name):
+    """Put the ID of a group into the policy of the token."""
+
+    def setup(lab):
+        number = lab.good("GET", f"identity/group/name/{name}")["data"]["id"]
+        case = next(case for case in ALL if case.name == f"group-{name}")
+        text = case.text.replace("GROUP", number)
+        lab.good("PUT", f"sys/policies/acl/{case.name}", {"policy": text})
+
+    return setup
+
+
+def needs_mfa(lab):
+    """A second factor for all logins with a user name."""
+    method = lab.good("POST", "identity/mfa/method/totp", {"issuer": "lab"})["data"]["method_id"]
+    lab.good("POST", "identity/mfa/login-enforcement/all", {
+        "mfa_method_ids": [method], "auth_method_types": ["userpass"],
+    })  # fmt: skip
+
+
+def no_board(lab):
+    """Policies that only take rights away."""
+    text = rule("kv/data/board/*", "deny")
+    lab.good("PUT", "sys/policies/acl/no-board", {"policy": text})
+    text = rule("auth/token/*", "deny")
+    lab.good("PUT", "sys/policies/acl/no-tokens", {"policy": text})
+
+
+def no_policies(lab):
+    text = rule("sys/policies/acl/*", "deny") + rule("sys/policy/*", "deny")
+    lab.good("PUT", "sys/policies/acl/no-policies", {"policy": text})
+
+
+def busy_role(lab):
+    """A token role that is in use, with settings that would stand in the way."""
+    lab.good("POST", "auth/token/roles/busy", {
+        "allowed_policies": ["orders"], "disallowed_policies": ["platform-admin"],
+        "token_num_uses": 1, "token_bound_cidrs": ["10.9.9.9/32"],
+    })  # fmt: skip
+
+
+def two_roles(lab):
+    """A token role for batch tokens next to a normal one, both with the same policy."""
+    lab.good("PUT", "sys/policies/acl/maker", {
+        "policy": rule("auth/token/create-orphan", "update", "sudo"),
+    })  # fmt: skip
+    for name, kind in ("a-batch", "batch"), ("b-normal", "service"):
+        lab.good("POST", f"auth/token/roles/{name}", {
+            "allowed_policies": ["maker"], "orphan": True, "token_type": kind, "renewable": False,
+        })  # fmt: skip
+
+
+def hidden_policy(lab):
+    """A role that gives two policies, one that the token can read and one that it cannot."""
+    text = rule("sys/policies/acl/writer", "update") + rule("sys/policy/writer", "update")
+    lab.good("PUT", "sys/policies/acl/writer", {"policy": text})
+    lab.good("PUT", "sys/policies/acl/hidden", {"policy": text.replace("update", "deny")})
+    lab.good("POST", "auth/token/roles/pair", {
+        "allowed_policies": ["writer", "hidden"], "orphan": True, "token_no_default_policy": True,
+    })  # fmt: skip
+
+
+def far_login(lab):
+    """A token role with a policy for a login method on which the given token has no right."""
+    lab.good("PUT", "sys/policies/acl/users", {"policy": rule("auth/userpass/users/*", "create", "update")})
+    lab.good("POST", "auth/token/roles/users", {"allowed_policies": ["users"], "orphan": True})
+
+
+def split_roles(lab):
+    """The right to use a token role is in a policy that another token role gives."""
+    lab.good("PUT", "sys/policies/acl/user-of-second", {
+        "policy": rule("auth/token/create/second", "update"),
+    })  # fmt: skip
+    lab.good("POST", "auth/token/roles/first", {"allowed_policies": ["user-of-second"], "orphan": True})
+    lab.good("POST", "auth/token/roles/second", {"allowed_policies": ["orders"], "orphan": True})
+
+
+def deny_group(lab):
+    """The entity of alice is in a group that takes the right to write policies away."""
+    text = rule("sys/policies/acl/*", "deny") + rule("sys/policy/*", "deny")
+    lab.good("PUT", "sys/policies/acl/no-policies", {"policy": text + rule("kv/data/board/*", "deny")})
+    entity = lab.good("GET", "identity/entity/name/alice")["data"]["id"]
+    lab.good("POST", "identity/group", {
+        "name": "limited", "policies": ["no-policies"], "member_entity_ids": [entity],
+    })  # fmt: skip
+
+
+WRITES = ("create", "update")
+WRITE_NEW = rule("sys/policies/acl/team-payments-*", "create", "read", "update")
+ALL = [
+    # Tokens that companies really hand out
+    Case("root", "a root token", want="yes", policies=["root"]),
+    Case("admin-user", "somebody from the platform team", login="alice", want="yes", blind="same"),
+    Case("payments-user", "a developer of the payments team", login="bob"),
+    Case("payments-app", "an application with one policy", policies=["payments"]),
+    Case("auditor", "an auditor who may read all policies and roles", policies=["auditor"],
+         blind="same"),
+    Case("ci-starter", "a CI job that fetches the login of an application, unreadable for it",
+         policies=["ci-starter"], want="not certain"),
+    Case("ci-readable", "the same with the right to look at everything",
+         policies=["ci-starter", "auditor"], want="not certain", blind="same"),
+    Case("helpdesk", "the helpdesk may reset every password, also that of an admin",
+         login="help", want="not certain", blind="same"),
+    Case("templated", "a policy with the name of the user in it", policies=["own-folder"],
+         login="bob"),
+    Case("default-only", "a token with nothing but the default policy", policies=["default"]),
+    # Policies
+    Case("own-policy", "it may change its own policy", rule("sys/policies/acl/own-policy", "update"),
+         want="yes"),
+    Case("own-policy-seen", "and read it", rule("sys/policies/acl/own-policy-seen", "read", "update")
+         + rule("sys/policies/acl/default", "read"), want="yes", blind="same"),
+    Case("old-policy-path", "the same with the old path", rule("sys/policy/old-policy-path", "update"), want="yes"),
+    Case("create-only", "create alone does not write a policy",
+         rule("sys/policies/acl/*", "create")),
+    Case("own-policy-other", "it may change its own policy, but another one forbids it something",
+         rule("sys/policies/acl/own-policy-other", "update"), policies=["no-board"], setup=no_board,
+         want="yes", indirect=True),
+    Case("own-policy-less", "and the other one also forbids it to create tokens",
+         rule("sys/policies/acl/own-policy-less", "update"), policies=["no-board", "no-tokens"],
+         setup=no_board, want="not certain", works=False),
+    Case("default-policy", "it may change the default policy",
+         rule("sys/policies/acl/default", "update"), want="yes"),
+    Case("other-policy", "it may change policies that it does not have",
+         rule("sys/policies/acl/orders", "update")),
+    Case("denied-policy", "all policies but its own ones",
+         rule("sys/policies/acl/*", "create", "update") + rule("sys/policies/acl/default", "deny")
+         + rule("sys/policies/acl/denied-policy", "deny"), want="upper"),
+    Case("upper-case", "a rule with upper case letters", rule("sys/policies/acl/Upper-Case", "update"),
+         want="upper"),
+    Case("old-word", "it may not use the parameter policy, but an older name of it",
+         rule("sys/policy/old-word", "update", more='denied_parameters = { "policy" = [] }'),
+         want="yes", old_word=True),
+    Case("patch-policy", "it may patch its policy, which only OpenBao knows",
+         rule("sys/policies/acl/patch-policy", "read", "patch") + rule("sys/policies/acl/default", "read"),
+         want="patch", blind="same"),
+    Case("less-is-more", "it may create tokens without the policy that forbids something",
+         rule("sys/policies/acl/*", "read", "update", "list") + rule("auth/token/create", "update"),
+         policies=["no-policies"], setup=no_policies, want="not certain", taken=True),
+    Case("plus-policy", "a rule with a +", rule("sys/+/acl/plus-policy", "update"), want="yes"),
+    Case("plus-denied", "a + that takes the right away",
+         rule("sys/policies/*", "update") + rule("sys/policies/+/plus-denied", "deny")
+         + rule("sys/policies/+/default", "deny") + rule("sys/policy/*", "deny"),
+         want="upper"),
+    # Tokens
+    Case("sudo-create", "it may create tokens with any policy", want="not certain", taken=True,
+         text=rule("auth/token/create", "create", "update", "sudo")),
+    Case("sudo-create-seen", "and see the policies", want="yes", blind="same",
+         text=rule("auth/token/create", "update", "sudo") + SEE),
+    Case("plain-create", "it may create tokens with its own policies",
+         text=rule("auth/token/create", "create", "update") + SEE, blind="same"),
+    Case("write-and-create", "a new policy, but only its own for new tokens",
+         text=rule("auth/token/create", "update") + WRITE_NEW),
+    Case("write-and-sudo", "a new policy and any policy for new tokens", want="yes",
+         text=rule("auth/token/create", "update", "sudo") + WRITE_NEW),
+    Case("orphan-no-sudo", "orphan tokens without sudo",
+         text=rule("auth/token/create-orphan", "update") + WRITE_NEW),
+    Case("orphan-sudo", "orphan tokens with sudo", want="yes",
+         text=rule("auth/token/create-orphan", "update", "sudo") + WRITE_NEW),
+    Case("limited-create", "it may only name one harmless policy",
+         text=rule("auth/token/create", "update", "sudo",
+                   more='allowed_parameters = { "policies" = [["orders"]] }') + WRITE_NEW,
+         want="not certain", blind="same", works=False),
+    Case("denied-parameter", "it may not name policies",
+         text=rule("auth/token/create", "update", "sudo",
+                   more='denied_parameters = { "policies" = [] }') + WRITE_NEW + SEE,
+         want="not certain", blind="same"),
+    Case("required-parameter", "it has to give a reason that nobody knows of",
+         text=rule("auth/token/create", "update", "sudo",
+                   more='required_parameters = ["meta"]') + WRITE_NEW,
+         want="not certain", extra={"meta": {"reason": "x"}}),
+    # Token roles
+    Case("team-role", "a token role whose names fit the policies it may write",
+         text=rule("auth/token/create/team", "update") + rule("auth/token/roles/team", "read")
+         + WRITE_NEW, want="yes"),
+    Case("team-role-unseen", "the same without seeing the role",
+         text=rule("auth/token/create/team", "update") + WRITE_NEW, want="not certain", taken=True),
+    Case("weak-role", "a token role with a harmless policy",
+         text=rule("auth/token/create/deploy", "update") + rule("auth/token/roles/+", "read") + SEE,
+         blind="same"),
+    Case("ops-role", "a token role that gives the admin policy",
+         text=rule("auth/token/create/ops", "update") + rule("auth/token/roles/*", "read") + SEE,
+         want="yes", blind="same"),
+    Case("but-root-role", "a token role that forbids nothing but root",
+         text=rule("auth/token/create/but-root", "update") + rule("auth/token/roles/*", "read") + SEE,
+         want="yes", blind="same"),
+    Case("open-role", "a token role that allows only what the token has",
+         text=rule("auth/token/create/open", "update") + rule("auth/token/roles/*", "read") + SEE,
+         blind="same"),
+    Case("write-role", "it may write token roles and use them",
+         text=rule("auth/token/create/*", "update") + rule("auth/token/roles/*", *WRITES)
+         + SEE, want="not certain", blind="same"),
+    Case("write-role-only", "it may write token roles but not use them",
+         text=rule("auth/token/roles/*", *WRITES) + SEE, blind="same"),
+    Case("busy-role", "it may write all token roles, one is in use already", setup=busy_role,
+         text=rule("auth/token/create/*", "update") + rule("auth/token/roles/*", "read", *WRITES)
+         + rule("auth/token/roles", "list") + SEE, want="yes", blind="same"),
+    Case("two-roles", "a role for batch tokens next to a normal one", setup=two_roles,
+         text=rule("auth/token/create/a-batch", "update") + rule("auth/token/create/b-normal", "update")
+         + rule("auth/token/roles/*", "read") + SEE, want="yes", blind="same"),
+    Case("hidden-policy", "a token role with a policy that it cannot see", setup=hidden_policy,
+         text=rule("auth/token/create/pair", "update", more='denied_parameters = { "policies" = [] }')
+         + rule("auth/token/roles/pair", "read") + rule("sys/policies/acl/writer", "read")
+         + rule("sys/policies/acl/hidden-policy", "read") + rule("sys/policies/acl/default", "read"),
+         want="not certain", works=False, blind="same"),
+    Case("far-login", "a token role that lets it write users, which it cannot do itself",
+         setup=far_login, text=rule("auth/token/create/users", "update")
+         + rule("auth/token/roles/users", "read") + SEE, want="not certain", blind="same", taken=True),
+    Case("split-roles", "it takes two tokens together", setup=split_roles,
+         text=rule("auth/token/create/first", "update") + rule("auth/token/roles/first", "read")
+         + rule("auth/token/roles/second", "read", "update")
+         + SEE, want="not certain", blind="same", taken=True),
+    Case("no-no-parent", "it may create any token, but not name every parameter",
+         text=rule("auth/token/create", "update", "sudo",
+                   more='denied_parameters = { "no_parent" = [] }') + SEE, want="yes", blind="same"),
+    # Identity
+    Case("own-entity", "a user who may write entities", login="carol",
+         text=rule("identity/entity", "update") + SEE, want="yes", blind="same"),
+    Case("other-entities", "a user who may write all entities but its own, which the default "
+         "policy only lets it read", login="carol",
+         text=rule("identity/entity/id/*", "update") + SEE, want="not certain", blind="same"),
+    Case("no-entity", "the same right for a token without an entity",
+         text=rule("identity/entity/id/*", "update") + SEE, want="not certain", blind="same"),
+    Case("new-group", "a user who may write groups", login="carol",
+         text=rule("identity/group", "update") + SEE, want="yes", blind="same"),
+    Case("group-admins", "a user who may manage the members of the admins", login="carol",
+         text=rule("identity/group/id/GROUP", "read", "update",
+                   more='allowed_parameters = { "member_entity_ids" = [] }') + SEE,
+         want="yes", blind="same", setup=group_id("admins")),
+    Case("group-readers", "a user who may manage the members of a harmless group", login="carol",
+         text=rule("identity/group/id/GROUP", "read", "update",
+                   more='allowed_parameters = { "member_entity_ids" = [] }') + SEE,
+         want="not certain", blind="same", setup=group_id("readers")),
+    # Users
+    Case("new-user", "it may create users", text=rule("auth/userpass/users/*", "create") + SEE
+         + SEE_MFA + rule("auth/userpass/users", "list"), want="yes", blind="same"),
+    Case("new-user-unseen", "the same without seeing if there is a second factor",
+         text=rule("auth/userpass/users/*", "create") + SEE + rule("auth/userpass/users", "list"),
+         want="not certain", blind="same"),
+    Case("new-user-mfa", "and there is one", setup=needs_mfa, works=False,
+         text=rule("auth/userpass/users/*", "create") + SEE + rule("auth/userpass/users", "list"),
+         want="not certain", blind="same"),
+    Case("reset-carol", "it may reset the password of a harmless user",
+         text=rule("auth/userpass/users/carol/password", "update")
+         + rule("auth/userpass/users/carol", "read") + SEE, want="not certain", blind="same"),
+    Case("reset-grace", "it may reset the password of somebody who is an admin through a group",
+         text=rule("auth/userpass/users/grace/password", "update")
+         + rule("auth/userpass/users/grace", "read") + SEE, want="not certain", blind="same",
+         taken=True),
+    Case("reset-in-entry", "it may write users, but give them no policies",
+         text=rule("auth/userpass/users/+", "read", "update",
+                   more='allowed_parameters = { "password" = [] }')
+         + rule("auth/userpass/users", "list") + SEE, want="not certain", blind="same"),
+    Case("own-user", "a user who may change its own policies", login="carol",
+         text=rule("auth/userpass/users/carol/policies", "update") + SEE, want="not certain",
+         blind="same"),
+    Case("reset-alice", "it may reset the password of an admin",
+         text=rule("auth/userpass/users/alice/password", "update")
+         + rule("auth/userpass/users/alice", "read") + SEE, want="not certain", blind="same"),
+    Case("reset-alice-denied", "but a group takes the rights of the admin away", setup=deny_group,
+         works=False,
+         text=rule("auth/userpass/users/alice/password", "update")
+         + rule("auth/userpass/users/alice", "read") + SEE, want="not certain", blind="same"),
+    Case("policies-of-user", "it may change the policies of a user but not the password",
+         text=rule("auth/userpass/users/carol/policies", "update") + SEE, blind="same"),
+    # AppRole
+    Case("platform-role", "it may log in with the AppRole of the platform team",
+         text=rule("auth/approle/role/platform/role-id", "read")
+         + rule("auth/approle/role/platform/secret-id", "create", "update")
+         + rule("auth/approle/role/platform", "read") + SEE + SEE_MFA,
+         want="not certain", blind="same"),
+    Case("platform-role-half", "it may make a secret ID, but not see the role ID",
+         text=rule("auth/approle/role/platform/secret-id", "update")
+         + rule("auth/approle/role/platform", "read") + SEE + SEE_MFA,
+         want="not certain", blind="same"),
+    Case("platform-role-id", "it may only read the role ID",
+         text=rule("auth/approle/role/platform/role-id", "read")
+         + rule("auth/approle/role/platform", "read") + SEE, blind="same"),
+    Case("new-approle", "it may create AppRoles, nothing else",
+         text=rule("auth/approle/role/*", "create") + rule("auth/approle/role", "list") + SEE
+         + SEE_MFA, want="yes", blind="same"),
+    Case("give-approle", "it may change the policies of an AppRole and log in with it",
+         text=rule("auth/approle/role/orders/*", "read", "update") + SEE + SEE_MFA,
+         want="not certain", blind="same"),
+    # What it does not follow
+    Case("jwt-roles", "it may write the roles of another login method",
+         text=rule("auth/jwt/role/*", *WRITES) + SEE, want="not certain", blind="same"),
+    Case("jwt-login", "it may log in there", text=rule("auth/jwt/login", "update") + SEE,
+         blind="same"),
+    Case("add-auth", "it may add login methods",
+         text=rule("sys/auth/*", *WRITES, "sudo") + SEE, want="not certain", blind="same"),
+    # Secrets
+    Case("destroyer", "it may list and destroy secrets, but not read them",
+         text=rule("kv/metadata/*", "list", "delete") + rule("kv/subkeys/*", "read") + SEE, blind="same"),
+    Case("cleaner", "it may delete and destroy versions",
+         text=rule("kv/metadata/*", "list") + rule("kv/delete/*", "update")
+         + rule("kv/destroy/payments/*", "update") + SEE, blind="same"),
+    Case("signer", "all transit keys and all SSH roles", text=rule("transit/*", "read", "list", *WRITES)
+         + rule("ssh/*", "read", "list", *WRITES) + SEE, blind="same"),
+    Case("team-names", "roles that fit a pattern", text=rule("database/creds/team-*", "read")
+         + rule("pki/issue/*", "update") + rule("pki/root/sign-intermediate", "update") + SEE,
+         blind="same"),
+    # Special tokens
+    Case("no-default", "a token that cannot see anything about itself", policies=["orders"],
+         no_default_policy=True, want="not certain", options=["--spend-uses"]),
+    Case("no-default-stop", "the same without the option", policies=["orders"],
+         no_default_policy=True, fails="--spend-uses"),
+    Case("last-use", "a token that can be used once", policies=["payments"], num_uses=1,
+         fails="only one use left"),
+    Case("spend-uses", "a token with uses enough", policies=["payments"], num_uses=200,
+         options=["--spend-uses"]),
+    Case("run-out", "a token with too few uses", policies=["payments"], num_uses=4,
+         options=["--spend-uses"]),
+    Case("wrapping", "a wrapping token", wrap=True, fails="this is a wrapping token"),
+    Case("few-uses", "a token that can be used five times", policies=["payments"], num_uses=5,
+         fails="only a few more times"),
+    Case("batch", "a batch token that may create tokens", type="batch",
+         text=rule("auth/token/create", "update", "sudo") + SEE, blind="same"),
+]

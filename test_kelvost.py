@@ -1,0 +1,407 @@
+# Copyright (C) 2027 Hungyu Lin
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Tests without a server. Fake gives the answers of one. The lab folder tries real servers."""
+
+import contextlib
+import io
+import time
+import unittest
+
+import kelvost
+
+
+class Fake(kelvost.Server):
+    """A server with a few policies, users and roles."""
+
+    def __init__(self, policies, own, reads=None, lists=None, version="2.2.2", plugin="vault"):
+        super().__init__("https://vault.test:8200", "token")
+        self.texts = policies
+        self.whole = kelvost.Rights()
+        for name in own:
+            self.whole |= kelvost.rights_of(policies[name])[0]
+        self.me = {"policies": own, "display_name": "token", "entity_id": "", "type": "service"}
+        self.answers = reads or {}
+        self.folders = lists or {}
+        self.version, self.plugin = version, plugin
+        self.asked = []
+        self.wrapping = False
+        self.mounts = None
+        self.short = None  # how many names the server gives in a list
+
+    def ask(self, method, path, body=None):
+        if not self.allowed(method, path):
+            raise AssertionError(f"{method} {path}")
+        self.asked.append((method, path))
+        if path == "sys/seal-status":
+            return 200, {"sealed": False, "version": self.version}
+        if path == "auth/token/lookup-self":
+            return 200, self.me
+        if path == "sys/internal/ui/mounts":
+            plugin = {"running_plugin_version": f"v1+builtin.{self.plugin}"}
+            return 200, {
+                "secret": self.mounts
+                or {"kv/": {"type": "kv", "options": {"version": "2"}, **plugin}},
+                "auth": {
+                    "token/": {"type": "token"},
+                    "userpass/": {"type": "userpass"},
+                    "approle/": {"type": "approle", **plugin},
+                },
+            }
+        if path == "sys/internal/ui/resultant-acl":
+            exact, wide = {}, {}
+            for pattern, rule in self.whole.rules.items():
+                shown = {"capabilities": sorted(rule.caps)}
+                if kelvost.is_plus(pattern):
+                    if self.plugin == "vault":
+                        wide[pattern] = shown
+                elif pattern.endswith("*"):
+                    wide[pattern[:-1]] = shown
+                else:
+                    exact[pattern] = shown
+            return 200, {"root": False, "exact_paths": exact, "glob_paths": wide}
+        if path == "sys/wrapping/lookup":
+            return (200, {"creation_path": "x"}) if self.wrapping else (400, None)
+        if method == "POST":
+            return 200, {one: sorted(self.caps(one)) for one in body["paths"]}
+        if ("list" if method == "LIST" else "read") not in self.caps(path):
+            return 403, None
+        if method == "LIST":
+            names = self.texts if path == "sys/policies/acl" else self.folders.get(path)
+            return (200, {"keys": list(names)[: self.short]}) if names else (404, None)
+        name = path.rpartition("/")[2]
+        if path.startswith("sys/policies/acl/") and name in self.texts:
+            return 200, {"policy": self.texts[name]}
+        return (200, self.answers[path]) if path in self.answers else (404, None)
+
+    def caps(self, path):
+        rule, _ = self.whole.find(path)
+        return rule.caps if rule else {"deny"}
+
+
+def rule(path, *caps, more=""):
+    return f'path "{path}" {{ capabilities = {list(caps)} {more} }}\n'.replace("'", '"')
+
+
+SEE = rule("sys/policies/acl/*", "read") + rule("sys/policies/acl", "list")
+ADMIN = rule("sys/policies/acl/*", "create", "read", "update")
+
+
+def ask(text, reads=None, lists=None, **more):
+    server = Fake({"mine": text, "admin": ADMIN}, ["mine"], reads, lists, **more)
+    return kelvost.examine(server)
+
+
+def answer(*args, **more):
+    return ask(*args, **more)["full_control"]["answer"]
+
+
+class Patterns(unittest.TestCase):
+    def test_which_paths_a_rule_covers(self):
+        for pattern, path, wanted in (
+            ("a/b", "a/b", True),
+            ("a/b", "a/b/c", False),
+            ("a/*", "a/b/c", True),
+            ("a/*", "a", False),
+            ("a/b*", "a/bcd/e", True),
+            ("+/b", "a/b", True),
+            ("+/b", "a/c/b", False),
+            ("a/+/c", "a/b/c", True),
+            ("a/+", "a/b/c", False),
+            ("a/+/c*", "a/b/cd/e", True),
+        ):
+            with self.subTest(pattern=pattern, path=path):
+                self.assertEqual(kelvost.rule_matches(pattern, path), wanted)
+                self.assertEqual(kelvost.matches(pattern, path), wanted)
+
+    def test_the_most_exact_rule_counts(self):
+        for text, path, wanted in (
+            (rule("a/*", "read") + rule("a/b", "deny"), "a/b", "deny"),
+            (rule("a/*", "deny") + rule("a/b/*", "read"), "a/b/c", "read"),
+            (rule("a/+/c", "deny") + rule("a/b/*", "read"), "a/b/c", "read"),
+            (rule("a/*", "read") + rule("a/+/c", "deny"), "a/b/c", "deny"),
+        ):
+            with self.subTest(text=text):
+                found, _ = kelvost.rights_of(text)[0].find(path)
+                self.assertEqual(found.caps, {wanted})
+
+    def test_a_path_that_fits_two_patterns(self):
+        one, two = kelvost.tokens("auth/+/role/x*"), kelvost.tokens("auth/approle/*")
+        self.assertEqual(kelvost.meet(one, two, "new"), "auth/approle/role/xnew")
+        self.assertIsNone(kelvost.meet(one, kelvost.tokens("sys/*"), "new"))
+
+    def test_a_deny_with_another_spelling_is_not_sure(self):
+        rights = kelvost.rights_of(rule("a/*", "read") + rule("A/b", "deny"))[0]
+        self.assertFalse(rights.find("a/b")[1])
+        self.assertTrue(rights.find("a/c")[1])
+
+
+class Policies(unittest.TestCase):
+    def test_hcl_and_json(self):
+        for text in (
+            '# text\npath "a/*" { capabilities = ["read", "list",] /* x */ }',
+            '{"path": {"a/*": {"capabilities": ["read", "list"]}}}',
+            '{"path": [{"a/*": {"capabilities": ["read", "list"]}}]}',
+            'name = "x"\npath "/a/*" { policy = "read" }',
+        ):
+            with self.subTest(text=text):
+                rights, unknown = kelvost.rights_of(text)
+                self.assertEqual(unknown, [])
+                self.assertEqual(rights.rules["a/*"].caps, {"read", "list"})
+
+    def test_what_it_does_not_understand(self):
+        for text in ('path "a" {', 'path "a" { new = 1 }', 'other "a" {}', 'path "a" = ', "%"):
+            with self.subTest(text=text), self.assertRaises(kelvost.Unreadable):
+                kelvost.rights_of(text)
+
+    def test_two_rules_for_one_path(self):
+        both = kelvost.Rule({"read"}) + kelvost.Rule({"update"})
+        self.assertEqual(both.caps, {"read", "update"})
+        self.assertTrue((both + kelvost.Rule({"deny"})).denies)
+
+    def test_limits_on_parameters(self):
+        for limits, data, wanted in (
+            ({"allowed": {"a": []}}, {"a": "x"}, False),
+            ({"allowed": {"a": []}}, {"b": "x"}, True),
+            ({"allowed": {"a": ["y"]}}, {"a": "x"}, True),
+            ({"allowed": {"*": []}}, {"b": "x"}, False),
+            ({"denied": {"a": []}}, {"a": "x"}, True),
+            ({"denied": {"*": []}}, {"a": "x"}, True),
+        ):
+            with self.subTest(limits=limits, data=data):
+                self.assertIs(kelvost.Rule({"update"}, **limits).refuses(data), wanted)
+        text = kelvost.Rule({"update"}, required=["meta"]).refuses({"a": "x"})
+        self.assertIn("meta", text)
+
+
+class Requests(unittest.TestCase):
+    def test_nothing_that_changes_or_shows_a_secret(self):
+        server = kelvost.Server("https://vault.test:8200", "token")
+        server.kv = {"kv/": 2, "old/": 1}
+        server.engines = {"kv/": "kv", "old/": "kv", "database/": "database", "pki/": "pki"}
+        server.logins = {"approle/": "approle", "userpass/": "userpass"}
+        for method, path in (
+            ("GET", "kv/data/a"),
+            ("GET", "old/a"),
+            ("LIST", "old/a"),
+            ("GET", "database/creds/a"),
+            ("LIST", "database/creds/a"),
+            ("POST", "pki/issue/a"),
+            ("GET", "auth/approle/role/a/role-id"),
+            ("LIST", "auth/approle/role/a/secret-id"),
+            ("POST", "auth/approle/role/a/secret-id"),
+            ("POST", "auth/token/create"),
+            ("PUT", "sys/policies/acl/a"),
+            ("DELETE", "sys/policies/acl/a"),
+            ("GET", "sys/policies/acl/../../raw/x"),
+            ("GET", "sys/raw/x"),
+            ("GET", "sys/storage/raft/snapshot"),
+        ):
+            with self.subTest(method=method, path=path):
+                self.assertFalse(server.allowed(method, path))
+                if ".." not in path:
+                    with self.assertRaises(AssertionError):
+                        server.ask(method, path)
+        self.assertTrue(server.allowed("LIST", "kv/metadata/a/"))
+        self.assertTrue(server.allowed("LIST", "old/a/"))
+
+
+class FullControl(unittest.TestCase):
+    def test_no_rights(self):
+        self.assertEqual(answer(rule("kv/data/a", "read")), "no")
+
+    def test_its_own_policy(self):
+        self.assertEqual(answer(rule("sys/policies/acl/mine", "update")), "yes")
+        self.assertEqual(answer(rule("sys/policies/acl/mine", "create")), "no")
+        self.assertEqual(answer(rule("sys/policies/acl/other", "update")), "no")
+
+    def test_a_token_with_another_policy(self):
+        create = rule("auth/token/create", "update", "sudo")
+        report = ask(create + SEE)["full_control"]
+        self.assertEqual(report["answer"], "yes")
+        self.assertEqual([step["do"] for step in report["steps"]], ["create_token", "write_policy"])
+        self.assertEqual(report["steps"][1]["policy"], "admin")
+        self.assertEqual(report["steps"][1]["full_control"], 1)
+        self.assertEqual(answer(create), "not certain")
+        self.assertEqual(answer(rule("auth/token/create", "update") + SEE), "no")
+
+    def test_a_required_parameter_is_no_barrier(self):
+        text = rule("sys/policies/acl/mine", "update", more='required_parameters = ["note"]')
+        text += rule("sys/policies/acl/mine", "read")
+        self.assertEqual(answer(text), "not certain")
+
+    def test_a_token_role(self):
+        use = rule("auth/token/create/ops", "update") + rule("auth/token/roles/ops", "read") + SEE
+        role = {"allowed_policies": ["admin"], "orphan": True}
+        self.assertEqual(answer(use, {"auth/token/roles/ops": role}), "yes")
+        role = {"allowed_policies": ["mine"], "orphan": True}
+        self.assertEqual(answer(use, {"auth/token/roles/ops": role}), "no")
+        self.assertEqual(answer(rule("auth/token/create/ops", "update") + SEE), "not certain")
+
+    def test_a_server_that_hides_rules(self):
+        text = rule("sys/+/acl/mine", "update")
+        self.assertEqual(answer(text), "yes")
+        report = ask(rule("kv/data/a", "read"), plugin="bao", version="2.7.4")["full_control"]
+        self.assertEqual(report["answer"], "not certain")
+        self.assertIn("+", report["reasons"][0])
+
+    def test_a_policy_with_a_name_from_the_login(self):
+        """A deny that depends on the login turns a yes into a condition."""
+        deny = rule("sys/policies/acl/{{identity.entity.name}}", "deny")
+        create = rule("auth/token/create-orphan", "update", "sudo") + SEE
+        server = Fake({"mine": create, "admin": ADMIN + deny}, ["mine"])
+        self.assertEqual(kelvost.examine(server)["full_control"]["answer"], "not certain")
+
+    def test_rights_from_groups_of_another_user(self):
+        users = "auth/userpass/users"
+        text = rule(users + "/alice/password", "update") + rule(users + "/alice", "read") + SEE
+        report = ask(text, {users + "/alice": {"token_policies": []}})["full_control"]
+        self.assertEqual(report["answer"], "not certain")
+        self.assertIn("groups", report["reasons"][0])
+
+    def test_users_that_it_cannot_list(self):
+        text = rule("auth/userpass/users/+", "read", "update", more='allowed_parameters = {"password" = []}')
+        self.assertEqual(answer(text), "not certain")
+
+    def test_no_parent_is_not_needed(self):
+        for limits in ('denied_parameters = {"no_parent" = []}', 'allowed_parameters = {"policies" = []}'):
+            server = Fake({"mine": SEE, "admin": ADMIN}, ["mine"])
+            server.texts["mine"] = SEE + rule("auth/token/create", "update", "sudo", more=limits)
+            server.whole = kelvost.rights_of(server.texts["mine"])[0]
+            with self.subTest(limits=limits):
+                self.assertEqual(kelvost.examine(server)["full_control"]["answer"], "yes")
+
+    def test_upper_case_and_a_slash_in_a_rule(self):
+        for version, expected in ("1.20.4", "not certain"), ("2.2.2", "no"):
+            text = rule("sys/policies/acl/Mine", "update")
+            self.assertEqual(answer(text, version=version), expected)
+            text = rule("sys/policies/acl/*", "update") + rule("sys/policies/acl/mine", "deny")
+            self.assertEqual(answer(text, version=version), expected)
+        self.assertNotEqual(answer(rule("sys/policies/acl/mine/", "update")), "no")
+
+    def test_patch_works_only_on_openbao(self):
+        text = rule("sys/policies/acl/mine", "patch", "read")
+        self.assertEqual(answer(text), "no")
+        self.assertEqual(answer(text, plugin="bao", version="2.7.4"), "yes")
+
+    def test_a_child_without_the_policy_that_forbids(self):
+        policies = {
+            "ops": ADMIN + rule("auth/token/create", "update"),
+            "limits": rule("sys/policies/acl/*", "deny"),
+        }
+        self.assertNotEqual(
+            kelvost.examine(Fake(policies, ["ops", "limits"]))["full_control"]["answer"], "no"
+        )
+
+    def test_an_existing_role_is_left_alone(self):
+        text = rule("auth/token/create/*", "update") + SEE + rule("auth/token/roles", "list")
+        text += rule("auth/token/roles/*", "create", "read", "update")
+        lists = {"auth/token/roles": ["ci"]}
+        role = {"auth/token/roles/ci": {"disallowed_policies": ["admin"], "token_num_uses": 1}}
+        step = ask(text, role, lists)["full_control"]["steps"][0]
+        self.assertEqual(step["role"], "new")
+
+    def test_a_policy_that_it_cannot_see(self):
+        policies = {
+            "mine": rule("auth/token/create/ops", "update")
+            + rule("auth/token/roles/ops", "read")
+            + rule("sys/policies/acl/writer", "read", "update"),
+            "writer": rule("kv/x", "read"),
+            "hidden": rule("auth/token/create", "deny") + rule("auth/token/create-orphan", "deny"),
+        }
+        role = {"allowed_policies": ["writer", "hidden"], "orphan": True}
+        server = Fake(policies, ["mine"], {"auth/token/roles/ops": role})
+        self.assertNotEqual(kelvost.examine(server)["full_control"]["answer"], "no")
+
+    def test_every_report_can_be_printed(self):
+        for text in (rule("kv/*", "read", "list"), rule("auth/token/create", "update", "sudo") + SEE):
+            with contextlib.redirect_stdout(io.StringIO()) as printed:
+                kelvost.show(ask(text, lists={"kv/metadata/": ["a", "b/"], "kv/metadata/b/": ["c"]}))
+            self.assertIn("Full control: ", printed.getvalue())
+            self.assertNotIn("None", printed.getvalue())
+
+
+class Secrets(unittest.TestCase):
+    def test_names_and_rights(self):
+        lists = {"kv/metadata/": ["a", "b/"], "kv/metadata/b/": ["c"]}
+        text = rule("kv/metadata/*", "list") + rule("kv/data/b/*", "read", "update")
+        engine = ask(text, lists=lists)["secrets"][0]
+        self.assertEqual(
+            engine["keys"], [{"name": "a", "can": []}, {"name": "b/c", "can": ["read", "change"]}]
+        )
+        self.assertTrue(engine["all_names"])
+
+    def test_rights_to_destroy(self):
+        lists = {"kv/metadata/": ["a"]}
+        text = rule("kv/metadata/*", "list", "delete") + rule("kv/subkeys/*", "read")
+        engine = ask(text, lists=lists)["secrets"][0]
+        self.assertEqual(engine["keys"][0]["can"], ["destroy", "read the field names of"])
+
+    def test_no_invented_names(self):
+        engine = self.engine("pki", rule("pki/issue/team-*", "update") + rule("pki/issue/web", "update"))
+        self.assertEqual(
+            {use["name"] for use in engine["uses"]}, {"any that fits pki/issue/team-*", "web"}
+        )
+
+    def test_other_rules_are_shown(self):
+        text = rule("pki/issue/web", "update") + rule("pki/root/sign-intermediate", "update")
+        engine = self.engine("pki", text)
+        self.assertEqual(
+            [(one["path"], one["told"]) for one in engine["rules"]],
+            [("pki/issue/web", True), ("pki/root/sign-intermediate", False)],
+        )
+
+    def test_the_settings_of_a_key_count(self):
+        text = rule("transit/export/signing-key/*", "read") + rule("transit/keys/*", "read", "list")
+        text += rule("transit/keys", "list")
+        for exportable in True, False:
+            key = {"exportable": exportable, "supports_signing": True}
+            engine = self.engine("transit", text, {"transit/keys/a": key}, {"transit/keys": ["a"]})
+            self.assertEqual(len(engine["uses"]), exportable)
+
+    def engine(self, kind, text, reads=None, lists=None):
+        server = Fake({"mine": text}, ["mine"], reads, lists)
+        server.mounts = {kind + "/": {"type": kind}}
+        return kelvost.examine(server)["secrets"][0]
+
+
+class Care(unittest.TestCase):
+    def test_a_wrapping_token_is_left_alone(self):
+        server = Fake({"mine": SEE}, ["mine"])
+        server.wrapping = True
+        with self.assertRaisesRegex(kelvost.Failure, "wrapping"):
+            kelvost.examine(server)
+        self.assertNotIn(("GET", "auth/token/lookup-self"), server.asked)
+
+    def test_a_token_that_may_not_look_itself_up(self):
+        server = Fake({"mine": SEE}, ["mine"])
+        server.me = None
+        with self.assertRaisesRegex(kelvost.Failure, "--spend-uses"):
+            kelvost.examine(server)
+        self.assertEqual(len(server.asked), 3)
+
+    def test_a_shortened_list_on_openbao(self):
+        """A list that may have more names never leads to a no."""
+        policies = {
+            "mine": rule("auth/token/create", "update", "sudo")
+            + rule("sys/policies/acl/*", "read")
+            + rule("sys/policies/acl", "list", more="pagination_limit = 1"),
+            "admin": ADMIN,
+        }
+        server = Fake(policies, ["mine"], plugin="bao", version="2.7.4")
+        server.short = 1
+        server.texts = {"mine": policies["mine"], "admin": ADMIN}
+        self.assertEqual(kelvost.examine(server)["full_control"]["answer"], "not certain")
+
+    def test_many_policies(self):
+        more = {
+            f"p{i}": rule(f"kv/data/t{i}/*", "read") + rule("auth/token/create", "update")
+            for i in range(300)
+        }
+        server = Fake({"mine": rule("auth/token/create", "update", "sudo") + SEE, **more}, ["mine"])
+        start = time.monotonic()
+        self.assertEqual(kelvost.examine(server)["full_control"]["answer"], "no")
+        self.assertLess(time.monotonic() - start, 30)
+
+
+if __name__ == "__main__":
+    unittest.main()

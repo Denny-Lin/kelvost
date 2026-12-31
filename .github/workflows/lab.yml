@@ -1,0 +1,62 @@
+# Starts real Vault and OpenBao servers and tries on them what the tool reports.
+name: Lab
+
+on:
+  push:
+    paths: [kelvost.py, "lab/**", .github/workflows/lab.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lab-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lab:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Checksums of the published archives. Vault stays at a version from before 5 December
+          # 2026, see HashiCorp's notice HCSEC-2026-64.
+          - name: vault-2.2.2
+            url: https://releases.hashicorp.com/vault/2.2.2/vault_2.2.2_linux_amd64.zip
+            sum: 5700edf139113609962fe371af7d2a53de8ecb720d545dc39b43de204515d3c4
+          - name: vault-1.20.4
+            url: https://releases.hashicorp.com/vault/1.20.4/vault_1.20.4_linux_amd64.zip
+            sum: fc5fb5d01d192f1216b139fb5c6af17e3af742aaeffc289fd861920ec55f2c9c
+          - name: openbao-2.7.4
+            url: https://github.com/openbao/openbao/releases/download/v2.7.4/openbao_2.7.4_linux_amd64.tar.gz
+            sum: 07da74902ea02b35acf06dd5e446e02fd8dd982f82ca06a0ae6c4e27a38d0cd4
+          - name: openbao-2.4.4
+            url: https://github.com/openbao/openbao/releases/download/v2.4.4/bao_2.4.4_Linux_x86_64.tar.gz
+            sum: a02f6e3e710616ae2687592a65bcbd72989500686d505bbd35ec5402b2847923
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    # A wrong answer only shows in the log, marked with "WRONG", and sends no mail.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Get the server
+        run: |
+          curl -sSfL -o archive "${{ matrix.url }}"
+          echo "${{ matrix.sum }}  archive" | sha256sum -c
+          mkdir bin
+          case "${{ matrix.url }}" in *.zip) unzip -q archive -d bin ;; *) tar -xzf archive -C bin ;; esac
+          mv bin/vault bin/server 2>/dev/null || mv bin/bao bin/server
+          bin/server version
+      - name: Start a database
+        run: |
+          sudo systemctl start postgresql
+          sudo -u postgres psql -qc "CREATE ROLE vaultadmin SUPERUSER LOGIN PASSWORD 'labpassword'"
+      - name: Try everything
+        env:
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          # After "Only " in the message of a commit come the names of the cases to try.
+          case "$MESSAGE" in "Only "*) first=${MESSAGE%%$'\n'*}; set -- ${first#Only } ;; *) set -- ;; esac
+          python3 lab/check.py bin/server "$@"

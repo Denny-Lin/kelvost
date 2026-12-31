@@ -1,0 +1,52 @@
+name: Wrong answer or crash
+description: kelvost says something that is not true, misses something, or stops with an error
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is public. Please remove tokens, secrets, addresses and names before you send it.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What is wrong?
+      options:
+        - It says that something works, but it does not
+        - It misses something that works
+        - It stops with an error
+        - Something else
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Command and output
+      description: The command and the part of the output that is wrong
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect, and what did you try?
+      description: If you tried it, what did the server answer?
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version of Vault or OpenBao
+      placeholder: "OpenBao 2.7.4"
+    validations:
+      required: true
+  - type: textarea
+    id: privileges
+    attributes:
+      label: Policies of the token
+      description: The rules in them, and the roles, users or groups that matter
+  - type: input
+    id: kelvost
+    attributes:
+      label: Version of kelvost
+      description: The output of `git log -1 --format=%h` in the folder that you cloned, or the day of the download
+    validations:
+      required: true

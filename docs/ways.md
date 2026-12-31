@@ -1,0 +1,72 @@
+# What kelvost looks for
+
+## Ways to full control
+
+Full control means a root token, or a token that can write a policy with any content and has this
+policy. From the given token, `kelvost` follows these ways, also several in a row:
+
+| Way | Rights it takes |
+|---|---|
+| change a policy that the token has | `update` on `sys/policies/acl/NAME` or `sys/policy/NAME`, on OpenBao from 2.6 on also `patch` |
+| create a token with any policy | `update` and `sudo` on `auth/token/create` or `auth/token/create-orphan` |
+| create a token without a policy that forbids something | `update` on `auth/token/create` or `auth/token/create-orphan` |
+| create a token from a token role | `update` on `auth/token/create/ROLE`, and a role that allows the policy or that it may write |
+| add a policy to its own entity, or to a group that it joins | `update` on `identity/entity` or `identity/group` |
+| write a user, or set a new password for one, and log in | `create` or `update` below `auth/userpass/users` |
+| write an AppRole, or fetch the login of one, and log in | `create`, `update` or `read` below `auth/approle/role` |
+
+The rights are worked out like the server does it: which rule counts if several fit, and the limits
+on parameters. A policy with new content does not lift the rules of the other policies of a token: it
+has to name their paths again, and what they forbid stays forbidden. `kelvost` counts this as full
+control only if the token can then create another one without them.
+
+Policies, users and AppRoles always have names in lower case. Vault before 2.2 (without the fixes 2.0.4
+and 2.1.2) and OpenBao before 2.6.3 compare a name with the rules before they change it to lower case.
+There, a name in upper case can escape from a rule that forbids it. `kelvost` tries this and names it as
+a condition.
+
+`create` on a policy is not enough, because the server never asks for it there.
+
+## What it sends
+
+Only these requests. `Server.allowed` in `kelvost.py` refuses all others.
+
+| Request | For |
+|---|---|
+| `GET sys/seal-status`, `sys/internal/ui/mounts`, `sys/internal/ui/namespaces` | version, engines and login methods |
+| `GET auth/token/lookup-self`, `sys/internal/ui/resultant-acl` | the token and its rules |
+| `POST sys/wrapping/lookup` | whether the token is a wrapping token, which `kelvost` leaves alone. It costs no use of the token |
+| `POST sys/capabilities-self` | what the token may do on some paths. It is a question, although it is a POST |
+| `LIST` and `GET` on `sys/policies/acl`, `auth/token/roles`, `auth/MOUNT/users`, `auth/MOUNT/role` | policies, roles and users |
+| `GET identity/entity/id/ID`, `identity/group/id/ID`, `identity/group/name/NAME`, `LIST identity/mfa/login-enforcement` | groups and second factors |
+| `GET` on the settings of transit keys and SSH roles | what they can be used for |
+| `LIST` in key-value engines, and of the roles or keys in database, PKI, SSH and transit engines | names |
+
+It never reads a secret, and never asks for database accounts, certificates or secret IDs, because
+that would create them.
+
+Be aware of this:
+
+- The audit log of the server records every request. `kelvost` does not hide.
+- Each request costs a use of a token with limited uses. `kelvost` stops with such a token unless
+  you add `--spend-uses`, but it takes one use to find out. A token with a single use is gone then.
+- For a normal token, the server notes in the audit log that it is no wrapping token.
+- The first time that anybody reads a new AppRole, the server itself adds a missing internal field to
+  its entry. It does the same when the role is used. This can happen when `kelvost` reads the role.
+
+## What it does not tell you
+
+- **OpenBao, and Vault before 1.21, do not show a token those of its rules that contain a `+`.** The
+  answer is then never `no`, unless the token may read all of its own policies.
+- It does not follow other login methods (such as LDAP, JWT, Kubernetes and clouds), new login
+  methods, plugins, audit devices, `sys/raw` or snapshots. If the token has rights there that could
+  matter, the answer is `not certain`.
+- OpenBao can leave names out of a list (`pagination_limit` in a policy) and only the policy tells. If
+  the token cannot read its policies, `kelvost` does not take a list for complete.
+- A user or role that it can log in as may get more rights from its groups. It names this as a reason
+  for `not certain`, but does not look these groups up.
+- It does not look into the cubbyhole of the token.
+- It does not look into namespaces, and was never tried with Vault Enterprise.
+- It does not open secrets. A secret may hold a stronger token or password.
+- It knows no security holes of the server.
+- It does not tell what the token can do with the systems behind a secret engine.

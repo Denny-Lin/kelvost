@@ -1,0 +1,2403 @@
+#!/usr/bin/env python3
+# Copyright (C) 2027 Hungyu Lin
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Show how far one HashiCorp Vault or OpenBao token can reach.
+
+It takes a token that you already have and answers two questions: can this token get full
+control of the server, and which secrets can it reach. It only reads. It changes nothing on
+the server and never asks for the value of a secret.
+"""
+
+import argparse
+import collections
+import errno
+import functools
+import getpass
+import http.client
+import json
+import os
+import re
+import ssl
+import sys
+import urllib.parse
+
+WRITES = ("create", "update", "patch")
+NOT_ASSIGNABLE = {"root", "response-wrapping", "control-group", "default-ceiling"}
+MOST_LISTS = 2000  # folders and other lists that it asks for in total
+MOST_READS = 2000  # policies, roles and users that it reads in total
+MOST_KEYS = 5000  # secrets that it looks at
+FILL = ("new", "kelvost")  # names for something that does not exist yet
+
+SPELLING = "the server compares the name with the rules before it changes it to lower case"
+HIDDEN = "none of its policies has a limit that the server does not show"
+NO_MFA = "the login asks for no second factor"
+GROUPS = "no group that it is in takes these rights away"
+
+
+class Failure(Exception):
+    """Something that ends the program with a message."""
+
+
+# ---------------------------------------------------------------- the server
+
+
+class Server:
+    """Sends the few requests that this program needs, and refuses to send any other."""
+
+    def __init__(self, target, token, insecure=False, ca=None):
+        if "://" not in target:
+            target = "https://" + target
+        try:
+            parts = urllib.parse.urlsplit(target)
+        except ValueError:
+            raise Failure("the address must look like https://vault.example.com:8200") from None
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise Failure("the address must look like https://vault.example.com:8200")
+        self.secure = parts.scheme == "https"
+        self.host = parts.hostname
+        if not re.fullmatch(r"[\w.:%-]+", self.host):
+            raise Failure("there is something in the address that no host name can have")
+        try:
+            self.port = parts.port or (443 if self.secure else 80)
+        except ValueError:
+            raise Failure("the port in the address is not a number") from None
+        self.name = parts.netloc.rpartition("@")[2]
+        self.base = parts.path.rstrip("/")
+        self.base = self.base[:-3] if self.base.endswith("/v1") else self.base
+        self.token = token
+        self.context = None
+        if self.secure:
+            try:
+                self.context = ssl.create_default_context(cafile=ca)
+            except OSError as error:
+                raise Failure(f"cannot use the certificate file {ca}: {error}") from None
+            if insecure:
+                self.context.check_hostname = False
+                self.context.verify_mode = ssl.CERT_NONE
+        self.link = None
+        self.kv = {}  # path of a mount: 1 or 2
+        self.engines = {}  # path of a mount: type
+        self.logins = {}  # path of an auth method below auth/: type
+        self.sent = 0
+        self.lists = 0
+        self.reads = 0
+        self.uses = None  # how often the token can still be used, None for no limit
+        self.failed = {}  # paths that the server answered with an error
+        self.sure_lists = False  # whether the server never shortens a list without saying so
+        self.lowers = None  # whether it changes names to lower case before it checks the rules
+        self.patches = False  # whether a policy can be changed with "patch"
+        self.cut = False  # it stopped asking because of a limit of its own
+
+    def allowed(self, method, path):
+        """Whether this request only reads, and gives no secret value and no new credentials."""
+        if any(part in (".", "..") for part in path.split("/")) or "//" in path:
+            return False
+        if method == "POST":
+            return path in ("sys/capabilities-self", "sys/wrapping/lookup")
+        if method == "GET":
+            if path in (
+                "sys/seal-status",
+                "auth/token/lookup-self",
+                "sys/internal/ui/resultant-acl",
+                "sys/internal/ui/mounts",
+                "sys/internal/ui/namespaces",
+            ):
+                return True
+            if re.fullmatch(
+                r"sys/policies/acl/[^/](?s:.*)|auth/token/roles/[^/]+"
+                r"|identity/entity/id/[^/]+|identity/group/(id|name)/[^/]+",
+                path,
+            ):
+                return True
+            for mount, kind in self.logins.items():
+                rest = path[len("auth/" + mount) :]
+                if path.startswith("auth/" + mount) and (
+                    (kind == "userpass" and re.fullmatch(r"users/[^/]+", rest))
+                    or (kind == "approle" and re.fullmatch(r"role/[^/]+", rest))
+                ):
+                    return True
+            for mount, kind in self.engines.items():  # settings, without any key material
+                folder = {"transit": "keys/", "ssh": "roles/"}.get(kind)
+                if folder and re.fullmatch(re.escape(mount + folder) + "[^/]+", path):
+                    return True
+            return False
+        if method == "LIST":
+            if path in ("sys/policies/acl", "auth/token/roles", "identity/mfa/login-enforcement"):
+                return True
+            for mount, kind in self.logins.items():
+                if path == f"auth/{mount}users" and kind == "userpass":
+                    return True
+                if path == f"auth/{mount}role" and kind == "approle":
+                    return True
+            for mount, version in self.kv.items():
+                if path.startswith(mount + ("metadata/" if version == 2 else "")):
+                    return path.endswith("/")
+            for mount, kind in self.engines.items():
+                if kind in USES and path in {mount + use.names for use in USES[kind]}:
+                    return True
+        return False
+
+    def lower_folders(self):
+        """Folders whose names the server changes to lower case."""
+        yield from ("sys/policies/acl/", "sys/policy/")
+        for mount, kind in self.logins.items():
+            if kind in ("userpass", "approle"):
+                yield f"auth/{mount}{'users' if kind == 'userpass' else 'role'}/"
+
+    def ask(self, method, path, body=None):
+        """The status and the data of the answer. The data is None if there is none."""
+        if "//" in path or any(part in (".", "..") for part in path.split("/")):
+            return 400, None  # no server answers such a path, but a rule may have it
+        if not self.allowed(method, path):
+            raise AssertionError(f"this program must not send {method} {path}")
+        headers = {"X-Vault-Token": self.token, "X-Vault-Request": "true"}
+        if path in ("sys/seal-status", "sys/wrapping/lookup"):
+            del headers["X-Vault-Token"]
+        elif self.uses is not None:
+            if self.uses < 1:
+                self.cut = True
+                return 0, None
+            self.uses -= 1
+        if body is not None:
+            body = json.dumps(body)
+            headers["Content-Type"] = "application/json"
+        address = self.base + "/v1/" + urllib.parse.quote(path, safe="/")
+        for attempt in (1, 2):
+            fresh = self.link is None
+            if fresh:
+                if self.secure:
+                    self.link = http.client.HTTPSConnection(
+                        self.host, self.port, timeout=60, context=self.context
+                    )
+                else:
+                    self.link = http.client.HTTPConnection(self.host, self.port, timeout=60)
+            try:
+                self.link.request(method, address, body, headers)
+                answer = self.link.getresponse()
+                text = answer.read()
+                break
+            except ssl.SSLCertVerificationError as error:
+                raise Failure(
+                    f"the certificate of {self.name} is not trusted: {error.verify_message}\n"
+                    "Give the certificate of its authority with --ca-cert. In a test network, "
+                    "-k accepts any."
+                ) from None
+            except (OSError, http.client.HTTPException) as error:
+                self.link.close()
+                self.link = None
+                # The server may close a connection that was open for a while. A token with
+                # limited uses may have lost one already.
+                if fresh or attempt == 2 or self.uses is not None:
+                    raise Failure(f"no answer from {self.name}: {error or 'closed'}") from None
+        self.sent += 1
+        if answer.status in (301, 302, 307, 308):
+            other = urllib.parse.urlsplit(answer.getheader("Location", "")).netloc
+            if not other:  # the path in another spelling
+                return 400, None
+            raise Failure(f"{self.name} sends requests on to {other}. Use that address instead.")
+        try:
+            data = json.loads(text) if text else None
+        except (ValueError, RecursionError):
+            raise Failure(f"{self.name} does not answer like Vault or OpenBao") from None
+        if answer.status == 503:
+            raise Failure(f"{self.name} is sealed or not ready")
+        if answer.status == 429 or (answer.status >= 500 and path == "sys/seal-status"):
+            raise Failure(f"{self.name} answered with error {answer.status}")
+        if answer.status >= 500:
+            self.failed[path] = answer.status
+            return answer.status, None
+        if isinstance(data, dict) and isinstance(data.get("data"), dict):
+            return answer.status, data["data"]
+        return answer.status, data if path == "sys/seal-status" else None
+
+    @functools.lru_cache(maxsize=None)
+    def read(self, path):
+        """The data at a path, False if there is nothing, or None if it may not be read."""
+        if self.reads >= MOST_READS:
+            self.cut = True
+            return None
+        self.reads += 1
+        status, data = self.ask("GET", path)
+        return data if status == 200 and data is not None else False if status == 404 else None
+
+    @functools.lru_cache(maxsize=None)
+    def names(self, path):
+        """The names in a folder, or None if it may not be listed."""
+        if self.lists >= MOST_LISTS:
+            self.cut = True
+            return None
+        self.lists += 1
+        status, data = self.ask("LIST", path)
+        if status == 404:
+            return ()
+        if status != 200 or data is None:
+            return None
+        keys = data.get("keys")
+        return tuple(name for name in keys if isinstance(name, str)) if isinstance(keys, list) else ()
+
+
+# ---------------------------------------------------------------- patterns
+
+
+def tokens(pattern, glob=False):
+    """A pattern as letters, "+" for a part without a slash, and "*" for anything.
+
+    In a rule, only a "*" at the end and a "+" that is a whole part are special. In a glob, such
+    as the allowed policies of a token role, every "*" is.
+    """
+    if glob:
+        return tuple(("*",) if letter == "*" else letter for letter in pattern)
+    end = ()
+    if pattern.endswith("*"):
+        pattern, end = pattern[:-1], (("*",),)
+    result = []
+    for part in pattern.split("/"):
+        result += [("+",)] if part == "+" else list(part)
+        result.append("/")
+    return tuple(result[:-1]) + end
+
+
+def meet(one, two, fill):
+    """A text that both patterns match, or None. `fill` stands for what is free in both."""
+    seen = set()
+
+    def walk(i, j):
+        # An explicit stack, because paths can be longer than Python likes to recurse.
+        stack = [(i, j, "")]
+        while stack:
+            i, j, text = stack.pop()
+            if i == len(one) and j == len(two):
+                return text
+            if (i, j) in seen:
+                continue
+            seen.add((i, j))
+            a = one[i] if i < len(one) else None
+            b = two[j] if j < len(two) else None
+            free_a, free_b = isinstance(a, tuple), isinstance(b, tuple)
+            if free_a and free_b:
+                stack += [(i, j + 1, text), (i + 1, j, text), (i + 1, j + 1, text + fill)]
+            elif free_a:
+                stack.append((i + 1, j, text))
+                if b is not None and (b != "/" or a == ("*",)):
+                    stack.append((i, j + 1, text + b))
+            elif free_b:
+                stack.append((i, j + 1, text))
+                if a is not None and (a != "/" or b == ("*",)):
+                    stack.append((i + 1, j, text + a))
+            elif a is not None and a == b:
+                stack.append((i + 1, j + 1, text + a))
+        return None
+
+    return walk(0, 0)
+
+
+def matches(pattern, text, glob=False):
+    return meet(tokens(pattern, glob), tuple(text), "") is not None
+
+
+def covers(wide, narrow):
+    """Whether every path of the rule `narrow` is also a path of `wide`, which ends with "*"."""
+    wide = wide[:-1].split("/")
+    if narrow.endswith("*"):
+        narrow = narrow[:-1]
+    narrow = narrow.split("/")
+    if len(narrow) < len(wide):
+        return False
+    for place, part in enumerate(wide):
+        if place == len(wide) - 1:
+            return part == "" or (narrow[place] != "+" and narrow[place].startswith(part))
+        if part not in ("+", narrow[place]):
+            return False
+    return True
+
+
+# ---------------------------------------------------------------- policies
+
+
+class Unreadable(Exception):
+    """A policy that this program does not understand."""
+
+
+LEXER = re.compile(
+    r"""\s+ | \#[^\n]* | //[^\n]* | /\*.*?\*/
+    | (?P<text>"(?:\\.|[^"\\\n])*")
+    | <<-?(?P<mark>\w+)\n(?P<here>.*?)\n[ \t]*(?P=mark)(?=\n|$)
+    | (?P<number>-?\d+(?:\.\d+)?(?![\w.-]))
+    | (?P<word>[A-Za-z_][\w.-]*)
+    | (?P<sign>[{}\[\]=:,])""",
+    re.X | re.S,
+)
+
+
+def lex(text):
+    place = 0
+    while place < len(text):
+        found = LEXER.match(text, place)
+        if not found:
+            raise Unreadable(f"character {place}")
+        place = found.end()
+        if found["text"] is not None:
+            try:
+                yield "text", json.loads(found["text"])
+            except ValueError:
+                raise Unreadable("a text with an unknown escape") from None
+        elif found["mark"] is not None:
+            yield "text", found["here"]
+        elif found["number"] is not None:
+            yield "number", float(found["number"])
+        elif found["word"] is not None:
+            word = found["word"]
+            yield ("number", word == "true") if word in ("true", "false") else ("word", word)
+        elif found["sign"] is not None:
+            yield "sign", found["sign"]
+    yield "end", None
+
+
+def parse(text):
+    """The entries of a policy in HCL or JSON, as (key, labels, value)."""
+    stream = list(lex(text))
+    place = 0
+
+    def peek(sign=None):
+        return stream[place] == ("sign", sign) if sign else stream[place][0]
+
+    def take(sign=None):
+        nonlocal place
+        if sign and not peek(sign):
+            raise Unreadable(f"no {sign} where one is needed")
+        place += 1
+        return stream[place - 1][1]
+
+    def value():
+        if peek("{"):
+            take()
+            return entries("}")
+        if peek("["):
+            take()
+            result = []
+            while not peek("]"):
+                result.append(value())
+                if not peek("]"):
+                    take(",")
+            take()
+            return result
+        if peek() in ("text", "number"):
+            return take()
+        raise Unreadable("a value is missing")
+
+    def entries(end):
+        result = []
+        while not (peek(end) if end else peek() == "end"):
+            if peek() not in ("text", "word"):
+                raise Unreadable("a name is missing")
+            names = [take()]
+            while peek() == "text":
+                names.append(take())
+            if peek("{"):
+                content = value()
+            else:
+                take(":" if peek(":") else "=")
+                content = value()
+            result.append((names[0], names[1:], content))
+            if peek(","):
+                take()
+        if end:
+            take(end)
+        return Entries(result)
+
+    if peek("{"):  # JSON
+        take()
+        return entries("}")
+    return entries(None)
+
+
+class Entries(list):
+    """What stands between { and }."""
+
+
+def table(entries):
+    """Entries as a dict. In HCL, `a { b = 1 }` may also be a list with one block."""
+    if isinstance(entries, list) and not isinstance(entries, Entries):
+        merged = {}
+        for item in entries:
+            merged.update(table(item))
+        return merged
+    if not isinstance(entries, Entries):
+        raise Unreadable("a block is missing")
+    return {key if not labels else (key, *labels): content for key, labels, content in entries}
+
+
+class Rule:
+    """What a policy allows on the paths of one pattern."""
+
+    def __init__(self, caps, allowed=None, denied=None, required=(), wrap=False, extra=None,
+                 cut=False):  # fmt: skip
+        self.cut = cut  # the server leaves names out of a list
+        self.caps = frozenset(caps)  # without any, it allows nothing, but forbids nothing either
+        if "deny" in self.caps:
+            self.caps = frozenset({"deny"})
+        self.allowed = {str(key).lower(): list(v or ()) for key, v in (allowed or {}).items()}
+        self.denied = {str(key).lower(): list(v or ()) for key, v in (denied or {}).items()}
+        self.required = {str(name).lower() for name in required or ()}
+        self.wrap = wrap  # the answer has to be wrapped
+        self.extra = extra  # another condition that the server sets
+
+    @property
+    def denies(self):
+        return "deny" in self.caps
+
+    def __add__(self, other):
+        """Both rules together, the way the server puts together two policies with one path."""
+        if self.denies or other.denies:
+            return Rule({"deny"})
+
+        def both(one, two):
+            result = dict(one)
+            for key, values in two.items():
+                old = result.get(key)
+                free = old == [] or values == []
+                result[key] = [] if free else values + (old or [])
+            return result
+
+        return Rule(
+            self.caps | other.caps,
+            both(self.allowed, other.allowed),
+            both(self.denied, other.denied),
+            self.required | other.required,
+            self.wrap or other.wrap,
+            self.extra or other.extra,
+            self.cut or other.cut,
+        )
+
+    def refuses(self, data):
+        """Whether the limits of this rule stand in the way of a request: False, True or a text."""
+        if data and "*" in self.denied:
+            return True
+        unsure = False
+        for key, value in data.items():
+            if key in self.denied:
+                if not self.denied[key]:
+                    return True
+                unsure = True
+            if self.allowed and set(self.allowed) != {"*"}:
+                if key not in self.allowed:
+                    if "*" not in self.allowed:
+                        return True
+                elif self.allowed[key]:
+                    if fits(value, self.allowed[key]) is False:
+                        return True
+                    unsure = unsure or fits(value, self.allowed[key]) is None
+        if unsure:
+            return "the limits on its parameters let the values through"
+        missing = sorted(self.required - set(data))
+        if missing:
+            return f"the request may also name {', '.join(missing)}, which the policy requires"
+        if self.extra:
+            return self.extra
+        if self.wrap:
+            return "a wrapped answer is enough"
+        return False
+
+
+def fits(value, wanted):
+    """Whether a value is one of those that a rule names. None if only a try can tell."""
+    if value is ANY:
+        return None
+    if isinstance(value, list) and len(value) == 1 and isinstance(value[0], str):
+        # Some versions compare the whole list, others each value in it.
+        if [value[0]] in wanted:
+            return True
+        near = any(isinstance(item, str) and matches(item, value[0], True) for item in wanted)
+        return None if near else False
+    if isinstance(value, str):
+        return any(isinstance(item, str) and matches(item, value, True) for item in wanted)
+    return value in wanted
+
+
+ANY = object()  # a value that the user of the token can choose freely
+
+
+class Rights:
+    """All rules that count for one token."""
+
+    def __init__(self, complete=True):
+        self.rules = {}  # pattern: Rule
+        self.vague = set()  # patterns that may be forbidden, depending on the login
+        self.complete = complete  # whether these are all of them
+        self.root = False
+
+    def add(self, pattern, rule):
+        old = self.rules.get(pattern)
+        self.rules[pattern] = old + rule if old else rule
+
+    def __or__(self, other):
+        result = Rights(self.complete and other.complete)
+        result.root = self.root or other.root
+        result.vague = self.vague | other.vague
+        for source in (self, other):
+            for pattern, rule in source.rules.items():
+                result.add(pattern, rule)
+        return result
+
+    def upper_denies(self, path):
+        """Whether a rule that forbids something fits only without regard to upper and lower case."""
+        return any(
+            rule.denies and pattern != pattern.lower()
+            and meet(tokens(pattern.lower()), tokens(path.lower()), "x")
+            for pattern, rule in self.rules.items()
+        )  # fmt: skip
+
+    @functools.lru_cache(maxsize=None)
+    def find(self, path):
+        """The rule that counts for a path, as the server picks it, and whether that is sure."""
+        found = self.rules.get(path) if not path.endswith("*") else None
+        best = None
+        if found is None:
+            for pattern, rule in self.rules.items():
+                if any(letter in pattern for letter in "+*") and rule_matches(pattern, path):
+                    rank = priority(pattern)
+                    if best is None or rank > best:
+                        best, found = rank, rule
+        # From 2.2.2 on, Vault takes an exact rule with or without a slash at the end for the other.
+        twin = self.rules.get(path[:-1] if path.endswith("/") else path + "/")
+        if twin and path not in self.rules and not path.endswith("*"):
+            return (found if found and not found.denies else twin), False
+        if found is None or found.denies:
+            return found, True
+        # Newer versions also let a deny count for other upper and lower case, and with or
+        # without a slash at the end.
+        for pattern, rule in self.rules.items():
+            if rule.denies and any(
+                rule_matches(pattern.lower(), other) for other in (path.lower(), path.lower() + "/")
+            ):
+                if not rule_matches(pattern, path):
+                    return found, False
+        return found, not any(rule_matches(pattern, path) for pattern in self.vague)
+
+
+def rule_matches(pattern, path):
+    if "+" not in pattern:
+        return path.startswith(pattern[:-1]) if pattern.endswith("*") else path == pattern
+    wide = pattern.endswith("*")
+    parts = (pattern[:-1] if wide else pattern).split("/")
+    given = path.split("/")
+    if len(given) < len(parts) or (not wide and len(given) != len(parts)):
+        return False
+    for place, part in enumerate(parts):
+        if part in ("+", given[place]):
+            continue
+        if wide and place == len(parts) - 1 and given[place].startswith(part):
+            continue
+        return False
+    return True
+
+
+def priority(pattern):
+    """Which of several rules with "+" or "*" wins: the greatest one."""
+    wide = pattern.endswith("*")
+    text = pattern[:-1] if wide else pattern
+    first = pattern.find("+") if is_plus(pattern) else len(text)
+    pluses = sum(part == "+" for part in text.split("/")) if is_plus(pattern) else 0
+    return first, not wide, -pluses, len(text), text
+
+
+def is_plus(pattern):
+    return pattern == "+" or "/+" in pattern or pattern.startswith("+/")
+
+
+TEMPLATE = re.compile(r"\{\{\s*(.*?)\s*\}\}")
+KNOWN_KEYS = {
+    "comment", "policy", "capabilities", "allowed_parameters", "denied_parameters",
+    "required_parameters", "min_wrapping_ttl", "max_wrapping_ttl", "mfa_methods",
+    "control_group", "subscribe_event_types", "pagination_limit", "expiration",
+    "list_scan_response_keys_filter_path",
+}  # fmt: skip
+OLD_POLICIES = {
+    "deny": ["deny"],
+    "read": ["read", "list"],
+    "write": ["create", "read", "update", "delete", "list"],
+    "sudo": ["create", "read", "update", "delete", "list", "sudo"],
+}
+
+
+def rights_of(text, entity=None):
+    """The rights in the text of a policy, and the patterns with a name that is not known."""
+    rights = Rights()
+    unknown = []
+    for key, labels, content in parse(text):
+        if key == "name":
+            continue
+        if key != "path":
+            raise Unreadable(f"unknown entry {key}")
+        if labels:
+            paths = [(labels[0], content)]
+        else:
+            paths = [
+                (name, block)
+                for part in ([content] if isinstance(content, Entries) else content)
+                for name, block in table(part).items()
+            ]
+        for path, block in paths:
+            block = table(block)
+            if not isinstance(path, str) or set(block) - KNOWN_KEYS:
+                raise Unreadable(f"unknown entry in {path}")
+            caps = list(block.get("capabilities") or ())
+            caps += OLD_POLICIES[block["policy"]] if block.get("policy") else []
+            extra = None
+            if block.get("control_group") or block.get("mfa_methods"):
+                extra = "somebody else approves it"
+            if block.get("expiration"):
+                extra = f"it is not later than {block['expiration']}"
+            rule = Rule(
+                caps,
+                table(block["allowed_parameters"]) if "allowed_parameters" in block else None,
+                table(block["denied_parameters"]) if "denied_parameters" in block else None,
+                block.get("required_parameters"),
+                bool(block.get("min_wrapping_ttl") or block.get("max_wrapping_ttl")),
+                extra,
+                bool(block.get("pagination_limit") or block.get("list_scan_response_keys_filter_path")),
+            )
+            path = path[1:] if path.startswith("/") else path
+            filled = TEMPLATE.sub(lambda m: (entity or {}).get(m[1], m[0]), path)
+            if TEMPLATE.search(filled):
+                unknown.append((TEMPLATE.sub("+", filled), rule))
+            else:
+                rights.add(filled, rule)
+    return rights, unknown
+
+
+def rights_shown(data):
+    """The rights that the server shows a token about itself."""
+    rights = Rights()
+    rights.root = bool(data.get("root"))
+    for key, wide in ("exact_paths", False), ("glob_paths", True):
+        for path, info in table_of(data.get(key)).items():
+            info = table_of(info)
+            pattern = path + "*" if wide and not is_plus(path) else path
+            rights.add(
+                pattern,
+                Rule(
+                    info.get("capabilities") or (),
+                    info.get("allowed_parameters"),
+                    info.get("denied_parameters"),
+                    info.get("required_parameters"),
+                    bool(info.get("min_wrapping_ttl") or info.get("max_wrapping_ttl")),
+                ),
+            )
+    return rights
+
+
+# ---------------------------------------------------------------- one identity
+
+
+Need = collections.namedtuple("Need", "cap path")
+
+
+class Step:
+    def __init__(self, do, text, needs, conditions=(), **details):
+        self.do = do
+        self.text = text
+        self.needs = tuple(needs)
+        self.conditions = tuple(dict.fromkeys(conditions))
+        self.details = details
+
+    def as_dict(self):
+        return {
+            "do": self.do,
+            "text": self.text,
+            "needs": [{"capability": need.cap, "path": need.path} for need in self.needs],
+            "conditions": list(self.conditions),
+            **self.details,
+        }
+
+
+OWN = ("write_entity", "write_group", "join_group")  # steps that change the given token itself
+
+
+class Holder:
+    """A token: the one that was given, or one that it can get."""
+
+    def __init__(
+        self, rights, policies, parent=None, step=None, entity=None, creates=True, direct=None
+    ):
+        self.rights = rights
+        self.policies = frozenset(policies)
+        # Those of the token itself, without those of its entity.
+        self.direct = self.policies if direct is None else frozenset(direct)
+        self.parent = parent  # the token that it comes from
+        self.step = step  # and how
+        self.entity = entity  # whether the entity of the given token counts for it
+        self.creates = creates  # whether it may create other tokens
+        self.own = parent is None
+        self.asked = {}  # what the server says about a path, only for the given token
+        # Whether it may be able to write a policy.
+        self.writes = not rights.complete or rights.root or any(
+            rule.caps & set(WRITES)
+            and any(meet(tokens(p.lower()), tokens(top), "x") for top in ("sys/policies/acl/*", "sys/policy/*"))
+            for p, rule in rights.rules.items()
+        )  # fmt: skip
+
+    def chain(self):
+        """All tokens from the given one, without it, to this one."""
+        return () if self.own else self.parent.chain() + (self,)
+
+
+class Several:
+    """All tokens that it can get, to see whether they could do something only together."""
+
+    own = False
+    entity = True
+    creates = True
+    policies = direct = frozenset()
+
+    def __init__(self, members):
+        self.members = members
+        self.rights = Rights()
+        for member in members:
+            self.rights.complete = self.rights.complete and member.rights.complete
+            for pattern, rule in member.rights.rules.items():
+                if not rule.denies and rule.caps:
+                    old = self.rights.rules.get(pattern)
+                    self.rights.rules[pattern] = Rule(rule.caps | (old.caps if old else set()))
+
+    def chain(self):
+        return ()
+
+
+class Choice:
+    """Which policies a way can give."""
+
+    def __init__(self, fixed=None, allowed=None, globs=(), denied=(), subset=False):
+        self.subset = subset  # also several of the allowed ones at once
+        self.fixed = None if fixed is None else frozenset(fixed)
+        self.allowed = allowed  # None if any name will do
+        self.globs = tuple(globs)
+        self.denied = tuple(denied)
+
+    def takes(self, name):
+        if name in NOT_ASSIGNABLE:
+            return False
+        if self.fixed is not None:
+            return name in self.fixed
+        if any(matches(pattern, name, True) for pattern in self.denied):
+            return False
+        if self.allowed is None:
+            return True
+        return name in self.allowed or any(matches(glob, name, True) for glob in self.globs)
+
+    def patterns(self):
+        """Patterns, as tokens, that every name it takes fits."""
+        if self.fixed is not None or self.allowed is not None:
+            exact = self.fixed if self.fixed is not None else self.allowed
+            return [tuple(name) for name in sorted(exact)] + [tokens(glob, True) for glob in self.globs]
+        return [(("+",),)]
+
+
+# base: "clean" for a token of its own, "entity" if the policies of the entity count for it too, and
+# "own" if the given token itself gets the policies.
+Way = collections.namedtuple("Way", "choice make base creates")
+
+
+class Search:
+    """Looks for ways from the given token to others and to full control."""
+
+    def __init__(self, server, me):
+        self.server = server
+        self.me = me  # what the server says about the token
+        self.hides_limits = True
+        self.reasons = {}  # why a "no" would not be certain, in order
+        self.notes = {}
+        self.maybe = False  # whether ways with conditions count in this round
+        self.limited = {}  # paths where only limits on parameters stand in the way
+        self.own = None
+
+    def doubt(self, text):
+        self.reasons[text] = True
+
+    # What a token may do
+
+    def ask_server(self, paths):
+        """What the given token may do on some paths. None if the server does not tell."""
+        asked = self.own.asked
+        missing = [path for path in dict.fromkeys(paths) if path not in asked]
+        for start in range(0, len(missing), 100):
+            part = missing[start : start + 100]
+            status, data = self.server.ask("POST", "sys/capabilities-self", {"paths": part})
+            for path in part:
+                caps = data.get(path) if status == 200 and data else None
+                asked[path] = None if caps is None else frozenset(caps)
+        return [asked[path] for path in paths]
+
+    def may(self, holder, cap, path, data=None):
+        """Whether a token may do something: False, or a tuple of conditions."""
+        if isinstance(holder, Several):
+            answers = [self.may(member, cap, path, data) for member in holder.members]
+            return min((one for one in answers if one is not False), key=len, default=False)
+        rule, certain = holder.rights.find(path)
+        if holder.rights.root:
+            return ()
+        if holder.own:
+            if holder.rights.complete and certain and (rule is None or cap not in rule.caps):
+                return False
+            caps = self.ask_server([path])[0]
+            if caps is not None:
+                if "root" in caps:
+                    return ()
+                if cap not in caps:
+                    return False
+                if rule is None or cap not in rule.caps:
+                    return (HIDDEN,)
+            elif rule is None or cap not in rule.caps:
+                if not holder.rights.complete:
+                    self.doubt("it cannot see all of its own rights")
+                return False
+            elif not holder.rights.complete:
+                return (HIDDEN,)
+        elif rule is None or cap not in rule.caps:
+            return False
+        conditions = []
+        if not holder.own and self.server.lowers and holder.rights.upper_denies(path):
+            conditions.append("no rule with another spelling or a name from the login forbids it")
+        elif not certain and not holder.own:
+            conditions.append("no rule with another spelling or a name from the login forbids it")
+        if data is None and cap not in WRITES:
+            refused = rule.extra or (rule.wrap and "a wrapped answer is enough")
+        else:
+            refused = rule.refuses(data or {})
+        if refused is True:
+            self.limited[path] = True
+            return False
+        if refused:
+            conditions.append(refused)
+        if holder.own and self.hides_limits:
+            conditions.append(HIDDEN)
+        return tuple(conditions)
+
+    def can(self, holder, *wanted):
+        """Needs and conditions for several (cap, path, data), or None if one is refused."""
+        needs, conditions = [], []
+        for cap, path, data in wanted:
+            answer = self.may(holder, cap, path, data)
+            if answer is False:
+                for other in self.respelled(holder, cap, path):
+                    answer = self.may(holder, cap, other, data)
+                    if answer is not False:
+                        answer = (*answer, SPELLING)
+                        path = other
+                        break
+            if answer is False or (answer and not self.maybe):
+                if answer:
+                    self.waiting = True
+                return None
+            needs.append(Need(cap, path))
+            conditions += answer
+        return needs, conditions
+
+    def respelled(self, holder, cap, path):
+        """The same policy, user or role in upper case letters, so that another rule counts.
+
+        The rules tell them apart, but the server then changes the name to lower case. Newer servers do
+        that first, so such a rule never fits there.
+        """
+        if self.server.lowers:
+            return
+        parts = path.split("/")
+        for start in self.server.lower_folders():
+            if not path.startswith(start):
+                continue
+            size = start.count("/")
+            # A name in upper case escapes from a rule that forbids the name in lower case.
+            new = "/".join((*parts[:size], parts[size].upper(), *parts[size + 1 :]))
+            rule, _ = holder.rights.find(new)
+            if new != path and rule and cap in rule.caps:
+                yield new
+            for pattern, rule in holder.rights.rules.items():
+                if rule.denies or pattern == pattern.lower():
+                    continue
+                given = pattern.split("/")
+                if len(given) <= size or given[size] == given[size].lower():
+                    continue
+                name = given[size]
+                wide = len(given) == size + 1 and name.endswith("*")
+                name = name[:-1] if wide else name
+                if parts[size].startswith(name.lower()) if wide else parts[size] == name.lower():
+                    new = [*parts[:size], name + parts[size][len(name) :], *parts[size + 1 :]]
+                    yield "/".join(new)
+
+    def fill(self, holder, before, after="", known=()):
+        """Names worth a try between `before` and `after`."""
+        names = dict.fromkeys(known)
+        base = tuple(before) + (("+",),) + tuple(after)
+        for pattern, rule in holder.rights.rules.items():
+            if rule.denies:
+                continue
+            for word in FILL:
+                path = meet(tokens(pattern), base, word)
+                if path:
+                    names[path[len(before) : len(path) - len(after)]] = None
+        if not holder.rights.complete:
+            names.update(dict.fromkeys(FILL))
+        names.pop("", None)
+        if holder.own and not holder.rights.complete:
+            self.ask_server([before + name + after for name in names])
+        return list(names)
+
+    def listed(self, folder):
+        """The names in a folder, as far as the given token may see them, and if that is all."""
+        if self.own.rights.complete:
+            if self.may_quiet("list", folder) is False and (
+                self.may_quiet("list", folder + "/") is False
+            ):
+                return (), False
+        names = self.server.names(folder)
+        return (names, self.whole_list(folder)) if names is not None else ((), False)
+
+    def whole_list(self, folder):
+        """Whether a list has all names. OpenBao may leave some out, and only the policy says so."""
+        if self.server.sure_lists or self.own.rights.root:
+            return True
+        rules = [self.own.rights.find(path)[0] for path in (folder.rstrip("/"), folder.rstrip("/") + "/")]
+        return bool(self.me.get("texts")) and not any(rule and rule.cut for rule in rules)
+
+    def may_quiet(self, cap, path):
+        rule, _ = self.own.rights.find(path)
+        return self.own.rights.root or (rule is not None and cap in rule.caps)
+
+    def look(self, path):
+        """What the given token can read at a path: data, False if there is nothing, or None."""
+        if self.own.rights.complete and not self.may_quiet("read", path):
+            return None
+        return self.server.read(path)
+
+    # Policies
+
+    @functools.lru_cache(maxsize=None)
+    def policy(self, name, mine=False):
+        """The rights that a policy gives, None if they cannot be seen.
+
+        `mine` is whether the token has the identity of the given one, and not one of its own.
+        """
+        data = self.look("sys/policies/acl/" + name)
+        if data is False:
+            return Rights()
+        if not data or not isinstance(data.get("policy"), str):
+            return None
+        try:
+            rights, unknown = rights_of(data["policy"], self.me["names"] if mine else None)
+        except (Unreadable, KeyError, TypeError, AttributeError) as error:
+            self.notes[f"it does not understand the policy {name} ({error})"] = True
+            return None
+        if mine and not self.me["entity"]:
+            return rights  # the server leaves out rules with a name that it cannot fill in
+        for pattern, rule in unknown:
+            if rule.denies:
+                rights.vague.add(pattern)
+            elif rule.caps & {*WRITES, "delete", "sudo"} and any(
+                meet(tokens(pattern), tokens(top), "x") for top in ("sys/*", "auth/*", "identity/*")
+            ):
+                rights.complete = False
+        return rights
+
+    def together(self, names, mine=False):
+        """The rights of several policies, the names of those that cannot be seen, and whether
+        one of these may forbid something that is not known.
+        """
+        result, hidden, blind = Rights(), [], False
+        for name in sorted(names):
+            rights = self.policy(name, mine)
+            if rights is None:
+                hidden.append(name)
+                if name in self.own.policies and self.own.rights.complete:
+                    # What it forbids, it also forbids the given token.
+                    rules = self.own.rights.rules.items()
+                    result.vague |= {pattern for pattern, rule in rules if rule.denies}
+                else:
+                    blind = True
+            else:
+                result |= rights
+        return result, hidden, blind
+
+    def writes_policy(self, holder, name):
+        """Needs and conditions to change a policy, or None."""
+        if name in NOT_ASSIGNABLE:
+            return None
+        path = "sys/policies/acl/" + name
+        for cap, one, data in (
+            ("update", path, {"policy": ANY}),
+            ("update", "sys/policy/" + name, {"policy": ANY}),
+            ("update", "sys/policy/" + name, {"rules": ANY}),
+            ("patch", path, {"policy": ANY}),
+        ):
+            if cap == "patch" and not self.server.patches:
+                continue
+            found = self.can(holder, (cap, one, data))
+            if found:
+                info = self.look(path)
+                if info and info.get("cas_required"):
+                    if not self.maybe:
+                        self.waiting = True
+                        return None
+                    found[1].append("the request also gives cas, the version of the policy")
+                return found
+        return None
+
+    # Ways to other policies
+
+    def exists(self, path, listed):
+        """Whether something is there: True, False or None."""
+        names, all_of_them = listed
+        name = path.rpartition("/")[2]
+        if name.lower() in {other.lower() for other in names}:
+            return True
+        if all_of_them:
+            return False
+        data = self.look(path)
+        return None if data is None else bool(data)
+
+    def writes_entry(self, holder, path, listed, options):
+        """Whether a token may write a role or user with one of several sets of parameters."""
+        there = self.exists(path, listed)
+        for data in options:
+            for cap, wanted, condition in (
+                ("create", False, "it does not exist yet"),
+                ("update", True, "it exists already"),
+            ):
+                if there is (not wanted):
+                    continue
+                found = self.can(holder, (cap, path, data))
+                if not found:
+                    continue
+                if there is not False:
+                    # What is not sent keeps its value.
+                    info = self.look(path)
+                    if not info or not self.plain(info):
+                        if not self.maybe:
+                            self.waiting = True
+                            continue
+                        found[1].append("the other settings of the entry do not stand in the way")
+                if there is None:
+                    other = "update" if cap == "create" else "create"
+                    if self.can(holder, (other, path, data)):
+                        found[0].append(Need(other, path))
+                    elif not self.maybe:
+                        self.waiting = True
+                        continue
+                    else:
+                        found[1].append(condition)
+                return found, data, there
+        return None
+
+    def plain(self, info):
+        """Whether an entry has no setting that limits what it gives."""
+        return not limits_of(info) and creates(info) and not any(
+            info.get(key)
+            for key in ("disallowed_policies", "disallowed_policies_glob", "allowed_policies_glob")
+        )
+
+    def ways(self, holder):
+        yield from self.token_ways(holder)
+        yield from self.identity_ways(holder)
+        for mount, kind in sorted(self.server.logins.items()):
+            if kind == "userpass":
+                yield from self.userpass_ways(holder, f"auth/{mount}")
+            elif kind == "approle":
+                yield from self.approle_ways(holder, f"auth/{mount}")
+
+    def token_ways(self, holder):
+        if not holder.creates:
+            return
+        for path in ("auth/token/create", "auth/token/create-orphan"):
+            data = {"policies": ANY}
+            orphan = path.endswith("orphan")
+            sudo = ("sudo", path, None)
+            found = not orphan and self.can(
+                holder, ("update", path, {**data, "no_parent": True}), sudo
+            )
+            base = "clean" if found or orphan or not holder.entity else "entity"
+            alone = bool(found)
+            found = found or self.can(holder, ("update", path, data), sudo)
+            choice = Choice()
+            if not found:
+                # Without sudo, only policies that the token has itself, but not all of them.
+                found = self.can(holder, ("update", path, data))
+                choice = Choice(allowed=set(holder.direct), subset=True)
+                if found and self.forbidden(holder) and not holder.direct:
+                    self.doubt("it can create tokens with fewer policies, but not see its own")
+                if not self.forbidden(holder):
+                    continue
+            if found:
+
+                def make(name, found=found, path=path, alone=alone, few=choice.subset):
+                    text = f"create a token with {'only ' if few else ''}the policy {name}"
+                    return Step(
+                        "create_token", text, *found, path=path, policy=name, no_parent=alone,
+                        policies=name.split(" and "),
+                    )  # fmt: skip
+
+                yield Way(choice, make, base, True)
+                if not choice.subset:
+                    break
+        folder = "auth/token/roles"
+        listed = self.listed(folder)
+        roles = self.fill(holder, "auth/token/create/", known=listed[0])
+        # A role that it writes itself allows every policy.
+        for role in new_first(self.fill(holder, folder + "/", known=roles)):
+            data = {"allowed_policies": ANY}
+            write = self.writes_entry(
+                holder, f"{folder}/{role}", listed, [{**data, "orphan": True}, data]
+            )
+            use = write and self.can(
+                holder, ("update", f"auth/token/create/{role}", {"policies": ANY})
+            )
+            if use:
+                needs, conditions = write[0][0] + use[0], write[0][1] + use[1]
+
+                orphan = "orphan" in write[1]
+
+                def make(name, role=role, needs=needs, conditions=conditions, orphan=orphan):
+                    text = (
+                        f"write the token role {role} so that it allows the policy {name}, "
+                        "and create a token with it"
+                    )
+                    return Step(
+                        "write_token_role", text, needs, conditions, role=role, policy=name,
+                        orphan=orphan,
+                    )  # fmt: skip
+
+                base = "clean" if orphan or not holder.entity else "entity"
+                yield Way(Choice(), make, base, True)
+                break
+        for role in roles:
+            path = f"auth/token/create/{role}"
+            found = self.can(holder, ("update", path, {"policies": ANY}))
+            bare = found or self.can(holder, ("update", path, None))
+            if not bare:
+                continue
+            data = self.look(f"{folder}/{role}")
+            if data is False or (role not in listed[0] and listed[1]):
+                continue
+            if data is None:
+                if role in listed[0] or role not in FILL:
+                    self.doubt(f"it can use the token role {role}, but not see what it allows")
+                else:
+                    self.doubt("it can use token roles, but not see which there are")
+                continue
+            if data.get("allowed_entity_aliases"):
+                self.doubt(f"the token role {role} can also give the rights of other entities")
+            allowed = data.get("allowed_policies") or []
+            globs = data.get("allowed_policies_glob") or []
+            denied = data.get("disallowed_policies") or []
+            denied_globs = data.get("disallowed_policies_glob") or []
+            conditions = list(bare[1]) + limits_of(data)
+            if not data.get("token_no_default_policy") and allowed:
+                allowed = allowed + ["default"]
+            if allowed or globs:
+                choice = Choice(allowed=set(allowed), globs=globs, denied=denied + denied_globs)
+            elif denied or denied_globs:
+                choice = Choice(denied=denied + denied_globs)
+            elif self.can(holder, ("sudo", path, None)):
+                choice = Choice()
+                bare = (bare[0] + [Need("sudo", path)], bare[1])
+            elif not self.forbidden(holder):
+                continue
+            elif not holder.direct:
+                self.doubt("it can create tokens with fewer policies, but not see its own")
+                continue
+            else:
+                allowed = sorted(holder.direct)
+                choice = Choice(allowed=set(allowed), subset=True)
+            if not found:
+                # Without naming policies, the token gets all that the role allows by name.
+                allowed = [name for name in allowed if name != "default" or choice.takes(name)]
+                if not allowed or not all(map(choice.takes, allowed)):
+                    continue
+                choice = Choice(fixed=allowed)
+
+            def make(name, role=role, needs=bare[0], conditions=conditions, found=found):
+                text = f"create a token with the policy {name} from the token role {role}"
+                return Step(
+                    "use_token_role", text, needs, conditions, role=role, policy=name,
+                    names_policy=bool(found),
+                )  # fmt: skip
+
+            orphan = bool(data.get("orphan"))
+            batch = str(data.get("token_type")) in ("batch", "default-batch")
+            base = "clean" if orphan or not holder.entity else "entity"
+            yield Way(choice, make, base, not batch and not data.get("token_num_uses"))
+
+    def identity_ways(self, holder):
+        entity = self.me["entity"]
+        if not entity:
+            return
+        name = self.me["names"].get("identity.entity.name")
+        for path, more in (
+            (f"identity/entity/id/{entity}", {}),
+            (f"identity/entity/name/{name}" if name else None, {}),
+            ("identity/entity", {"id": entity}),
+        ):
+            found = path and self.can(holder, ("update", path, {"policies": ANY, **more}))
+            if found:
+
+                def make(name, found=found, path=path):
+                    text = f"add the policy {name} to its own entity"
+                    return Step(
+                        "write_entity", text, *found, path=path, entity=entity, policy=name
+                    )
+
+                yield Way(Choice(), make, "own", self.own.creates)
+                break
+        data = {"policies": ANY, "member_entity_ids": ANY}
+        group = None
+        for path, more in (
+            ("identity/group", {"name": ANY}),
+            *(
+                ("identity/group/name/" + name, {})
+                for name in self.fill(holder, "identity/group/name/")
+            ),
+        ):
+            found = self.can(holder, ("update", path, {**data, **more}))
+            if found:
+                group = path, found
+                break
+        if group:
+
+            def make(name, path=group[0], found=group[1]):
+                text = f"make a group with the policy {name} and itself as a member"
+                return Step("write_group", text, *found, path=path, entity=entity, policy=name)
+
+            yield Way(Choice(), make, "own", self.own.creates)
+        for word in ("id", "name"):
+            before = f"identity/group/{word}/"
+            for name in self.fill(holder, before):
+                if name in FILL:
+                    continue
+                path = before + name
+                info = self.look(path)
+                if info is False or (info and info.get("type") == "external"):
+                    continue
+                unsure = [] if info else ["the group is not an external one"]
+                called = (info or {}).get("name") or name
+                for data in (
+                    {"policies": ANY, "member_entity_ids": ANY},
+                    {"member_entity_ids": ANY},
+                ):
+                    if unsure and not self.maybe:
+                        self.waiting = True
+                        continue
+                    found = self.can(holder, ("update", path, data))
+                    if not found:
+                        continue
+                    if "policies" in data:
+                        choice = Choice()
+                    elif info:
+                        choice = Choice(fixed=info.get("policies") or ())
+                    else:
+                        self.doubt(f"it can join the group {called}, but not see what it gives")
+                        break
+
+                    def make(
+                        policy, path=path, found=found, called=called, data=data, unsure=unsure
+                    ):
+                        text = f"make itself a member of the group {called}"
+                        if "policies" in data:
+                            text += f" and give the group the policy {policy}"
+                        return Step(
+                            "join_group", text, found[0], found[1] + unsure, path=path,
+                            entity=entity, policy=policy, sets="policies" in data,
+                        )  # fmt: skip
+
+                    yield Way(choice, make, "own", self.own.creates)
+                    break
+
+    def login(self, mount, known):
+        """The conditions of a login with a new or a `known` user or role. None if not now."""
+        conditions = []
+        rules, all_of_them = self.listed("identity/mfa/login-enforcement")
+        if rules or not all_of_them:
+            conditions.append(NO_MFA)
+        if known:
+            conditions.append(GROUPS)
+        if conditions and not self.maybe:
+            self.waiting = True
+            return None
+        return conditions
+
+    def forbidden(self, holder):
+        """Whether anything is forbidden to a token, that it might have without some policy."""
+        return bool(
+            isinstance(holder, Several)
+            or not holder.rights.complete
+            or holder.rights.vague
+            or any(rule.denies for rule in holder.rights.rules.values())
+        )
+
+    def joins(self, name, mount):
+        """A user or role that is there already may be in groups, and these give rights too."""
+        self.doubt(f"it can log in as {name} at {mount[:-1]}, whose groups may give it more")
+
+    def userpass_ways(self, holder, mount):
+        folder = mount + "users"
+        listed = self.listed(folder)
+        names = new_first(self.fill(holder, folder + "/", known=listed[0]))
+        written = False
+        for user in names:
+            path = f"{folder}/{user}"
+            options = [{"password": ANY, "token_policies": ANY}, {"password": ANY, "policies": ANY}]
+            found = None if written else self.writes_entry(holder, path, listed, options)
+            login = found and self.login(mount, found[2] is not False)
+            if found and login is not None:
+                written = True
+                needs, conditions = found[0]
+
+                def make(name, user=user, needs=needs, all_=conditions + login, data=found[1]):
+                    text = (
+                        f"write the user {user} at {mount[:-1]} with the policy {name}, "
+                        "and log in as this user"
+                    )
+                    return Step(
+                        "write_user", text, needs, all_, mount=mount, user=user, policy=name,
+                        parameter=[key for key in data if key != "password"][0],
+                    )  # fmt: skip
+
+                yield Way(Choice(), make, "clean", True)
+        users = self.fill(holder, folder + "/", "/password", listed[0])
+        myself = self.me["login"][1] if self.me["login"][0] == mount else None
+        for user in dict.fromkeys(map(str.lower, [*users, *names, *([myself] if myself else ())])):
+            reset = self.can(
+                holder, ("update", f"{folder}/{user}/password", {"password": ANY})
+            ) or self.can(holder, ("update", f"{folder}/{user}", {"password": ANY}))
+            if not reset and user == myself:
+                if not self.maybe:
+                    self.waiting = True
+                    continue
+                reset = [], [f"you know the password of {user}"]
+            if not reset:
+                continue
+            info = self.look(f"{folder}/{user}")
+            if info is False and user in FILL and not listed[1]:
+                self.doubt(f"it can change passwords at {mount[:-1]}, but not see which users exist")
+            if info is False or (listed[1] and user not in listed[0]):
+                continue
+            login = self.login(mount, True)
+            if login is None:
+                continue
+            if user != myself:
+                self.joins(f"the user {user}", mount)
+            needs, conditions = reset
+            conditions = conditions + login + limits_of(info or {})
+            give = self.can(
+                holder, ("update", f"{folder}/{user}/policies", {"token_policies": ANY})
+            ) or self.can(holder, ("update", f"{folder}/{user}/policies", {"policies": ANY}))
+            if not needs and not give:
+                continue
+            if give and info is None and user in FILL and user not in listed[0]:
+                self.doubt(f"it can change passwords at {mount[:-1]}, but not see which users exist")
+                continue
+            if give:
+
+                def make(
+                    name, user=user, needs=give[0] + needs, all_=conditions + give[1], new=bool(needs)
+                ):
+                    text = (
+                        f"give the user {user} at {mount[:-1]} the policy {name}"
+                        f"{' and a new password' if new else ''}, and log in as this user"
+                    )
+                    return Step(
+                        "take_user", text, needs, all_, mount=mount, user=user, policy=name,
+                        resets=new,
+                    )  # fmt: skip
+
+                yield Way(Choice(), make, "clean", True)
+                continue
+            if info is None:
+                if user in FILL and user not in listed[0]:
+                    text = f"it can change passwords at {mount[:-1]}, but not see which users exist"
+                else:
+                    text = f"it can log in as the user {user} at {mount[:-1]}, but not see its rights"
+                self.doubt(text)
+                continue
+
+            def make(name, user=user, needs=needs, all_=conditions):
+                text = f"set a new password for the user {user} at {mount[:-1]} and log in as this user"
+                return Step("reset_password", text, needs, all_, mount=mount, user=user)
+
+            yield Way(Choice(fixed=policies_of(info)), make, "clean", creates(info))
+
+    def approle_ways(self, holder, mount):
+        folder = mount + "role"
+        listed = self.listed(folder)
+        known = dict.fromkeys(listed[0])
+        for after in ("", "/secret-id", "/custom-secret-id", "/policies", "/role-id"):
+            known.update(dict.fromkeys(self.fill(holder, folder + "/", after, listed[0])))
+        written = False
+        for role in new_first(dict.fromkeys(map(str.lower, known))):
+            path = f"{folder}/{role}"
+            alone = {"bind_secret_id": False, "role_id": ANY, "token_bound_cidrs": ANY}
+            options = [{**alone, "token_policies": ANY}, {**alone, "policies": ANY}]
+            found = None if written else self.writes_entry(holder, path, listed, options)
+            login = found and self.login(mount, found[2] is not False)
+            if found and login is not None:
+                written = True
+
+                def make(name, role=role, needs=found[0][0], all_=found[0][1] + login):
+                    text = (
+                        f"write the AppRole {role} at {mount[:-1]} with the policy {name} and "
+                        "a role ID of its own, and log in with it"
+                    )
+                    return Step(
+                        "write_approle", text, needs, all_, mount=mount, role=role, policy=name
+                    )
+
+                yield Way(Choice(), make, "clean", True)
+            yield from self.approle_in(holder, mount, role, listed)
+
+    def approle_in(self, holder, mount, role, listed):
+        """Log in with an AppRole that exists already."""
+        path = f"{mount}role/{role}"
+        info = self.look(path)
+        if info is False and role in FILL and not listed[1]:
+            if self.can(holder, ("update", path + "/secret-id", {})):
+                self.doubt(f"it can use the AppRoles at {mount[:-1]}, but not see which there are")
+        if info is False or (listed[1] and role not in listed[0]):
+            return
+        needs, conditions, does = [], [], []
+        if not info or info.get("bind_secret_id", True):
+            for name, data in ("secret-id", {}), ("custom-secret-id", {"secret_id": ANY}):
+                found = self.can(holder, ("update", f"{path}/{name}", data))
+                if found:
+                    does.append(name)
+                    needs += found[0]
+                    conditions += found[1]
+                    break
+            else:
+                if self.me["login"] != (mount, role):
+                    return
+                if not self.maybe:
+                    self.waiting = True
+                    return
+                conditions.append(f"you know the secret ID of {role}")
+            if info and info.get("secret_id_bound_cidrs"):
+                conditions.append(
+                    "it connects from " + " or ".join(info["secret_id_bound_cidrs"])
+                )
+        for cap, data in ("read", None), ("update", {"role_id": ANY}):
+            found = self.can(holder, (cap, path + "/role-id", data))
+            if found:
+                does.append(cap + "-role-id")
+                needs += found[0]
+                conditions += found[1]
+                break
+        else:
+            if not does and not conditions:  # it can neither make a secret ID nor find out the role ID
+                return
+            if not self.maybe:
+                self.waiting = True
+                return
+            conditions.append(f"it knows the role ID of {role}")
+        login = self.login(mount, True)
+        if login is None:
+            return
+        conditions += login + limits_of(info or {})
+        if self.me["login"] != (mount, role):
+            self.joins(f"the AppRole {role}", mount)
+        if role in FILL and role not in listed[0] and info is None:
+            self.doubt(f"it can use the AppRoles at {mount[:-1]}, but not see which there are")
+            return
+        for key in ("token_policies", "policies"):
+            give = self.can(holder, ("update", path + "/policies", {key: ANY}))
+            if give:
+
+                def make(name, needs=needs + give[0], all_=conditions + give[1], key=key):
+                    text = f"give the AppRole {role} at {mount[:-1]} the policy {name} and log in with it"
+                    return Step(
+                        "take_approle", text, needs, all_, mount=mount, role=role, policy=name,
+                        does=does, parameter=key,
+                    )  # fmt: skip
+
+                yield Way(Choice(), make, "clean", True)
+                return
+        if info is None:
+            self.doubt(f"it can log in with the AppRole {role} at {mount[:-1]}, but not see its rights")
+            return
+
+        def make(name):
+            text = f"log in with the AppRole {role} at {mount[:-1]}"
+            return Step("use_approle", text, needs, conditions, mount=mount, role=role, does=does)
+
+        yield Way(Choice(fixed=policies_of(info)), make, "clean", creates(info))
+
+    # Putting it together
+
+    def run(self):
+        """The steps to full control, or None. Without conditions if possible."""
+        if self.own.rights.root:
+            return []
+        for self.maybe in (False, True):
+            self.waiting = False
+            self.reasons = {}
+            found = self.round()
+            if found is not None:
+                return found
+            if not self.waiting:
+                break
+        if len(self.holders) > 1 and self.round(self.holders) is not None:
+            self.doubt("it can get several tokens that together have the rights for a way")
+        self.look_for_doubts()
+        return None
+
+    def round(self, before=()):
+        """Look for a way. With the tokens from the round `before`, for one that takes several."""
+        self.holders = [Several(before), *before] if before else [self.own]
+        self.tried = set()  # the tokens that were tried with all policies so far
+        seen = {(self.own.policies, "own", True)}
+        carriers = []  # (token, way), without a way for the policies that the token has
+        for holder in self.holders:  # the list grows while it is read
+            ways = list(self.ways(holder))
+            count = len(carriers)
+            if not isinstance(holder, Several):
+                carriers.append((holder, None))
+            carriers += [(holder, way) for way in ways]
+            found = self.full(carriers, count)
+            if found is not None:
+                return found
+            for way in ways:
+                for names in self.offers(way):
+                    if {(names, way.base, way.creates), (names, way.base, True)} & seen:
+                        continue
+                    seen.add((names, way.base, way.creates))
+                    self.follow(holder, way, names)
+        return None
+
+    def offers(self, way):
+        """The sets of policies that a way can give, as far as they are known."""
+        if way.choice.fixed is not None:
+            return [way.choice.fixed]
+        names, all_of_them = self.listed("sys/policies/acl")
+        known = {name for name in (*names, *(way.choice.allowed or ())) if way.choice.takes(name)}
+        if way.choice.subset:
+            known = {name for name in way.choice.allowed if name not in NOT_ASSIGNABLE}
+            strict = {
+                name for name in known
+                if (rights := self.policy(name)) is None
+                or rights.vague or any(rule.denies for rule in rights.rules.values())
+            }  # fmt: skip
+            sets = [frozenset({name}) for name in sorted(known)]
+            sets += [known - {name} for name in sorted(strict)] + [known - strict]
+            return [frozenset(names) for names in dict.fromkeys(map(frozenset, sets)) if names]
+        if not all_of_them and (way.choice.allowed is None or way.choice.globs):
+            self.doubt("it can give itself policies, but not see which there are")
+        return [frozenset({name}) for name in sorted(known)]
+
+    def follow(self, holder, way, names):
+        """Add the token that a way gives with these policies."""
+        direct = names
+        rights, hidden, blind = self.together(names, way.base != "clean")
+        for name in hidden:
+            if name not in self.own.policies or self.forbidden(self.own):
+                self.doubt(f"it can get the policy {name}, but not see what it allows")
+        step = way.make(label(names))
+        if way.base == "own":
+            rights |= self.own.rights
+            names |= self.own.policies
+        elif way.base == "entity":
+            more, _, unseen = self.together(self.me["identity_policies"], True)
+            rights |= more
+            names |= frozenset(self.me["identity_policies"])
+            blind = blind or unseen
+        if blind:
+            if not self.maybe:
+                self.waiting = True
+                return
+            step.conditions += ("no policy that it cannot see takes these rights away",)
+        # The server no longer has to be asked about these, so they are complete in themselves.
+        self.holders.append(
+            Holder(rights, names, holder, step, way.base != "clean", way.creates, direct)
+        )
+
+    def full(self, carriers, count):
+        """The shortest way to write a policy and have it, or None.
+
+        The first `count` carriers were tried already, but not with the newest tokens.
+        """
+        best = None
+        for writer in self.holders:
+            if isinstance(writer, Several) or not writer.writes:
+                continue
+            start = count if id(writer) in self.tried else 0
+            self.tried.add(id(writer))
+            for holder, way in carriers[start:]:
+                choice = way.choice if way else Choice(fixed=holder.policies)
+                for name in self.writable(writer, choice):
+                    write = self.writes_policy(writer, name)
+                    if not write:
+                        continue
+                    plan = self.plan(writer, holder, way, name, write)
+                    if plan[-1]["conditions"] and not self.maybe:
+                        self.waiting = True
+                        continue
+                    rank = (
+                        sum(len(step["conditions"]) for step in plan),
+                        len(plan),
+                        holder is not writer,  # simpler to follow if it changes its own policy
+                    )
+                    if best is None or rank < best[0]:
+                        best = rank, plan
+                    break
+        return best and best[1]
+
+    def writable(self, writer, choice):
+        """Names of policies that this token may be able to write, among those of a choice."""
+        names = {}
+        for pattern in choice.patterns():
+            for word in FILL:
+                if not writer.rights.complete:
+                    names[meet(pattern, (("+",),), word)] = None
+                for before in "sys/policies/acl/", "sys/policy/":
+                    for rule_pattern, rule in writer.rights.rules.items():
+                        if rule.caps & set(WRITES):
+                            small = tokens(rule_pattern.lower().rstrip("/"))
+                            path = meet(small, tuple(before) + pattern, word)
+                            names[path and path[len(before) :].rstrip("/")] = None
+        fine = [name for name in names if name and name == name.lower() and choice.takes(name)]
+        return sorted(fine, key=lambda name: name == "default")
+
+    def barrier(self, holder, way, name):
+        """What still stands in the way after a token got the policy `name` with any content.
+
+        The other policies of the token keep their rules, and no rule can lift a "deny". This does
+        not matter if the token can create another one, which has only the new policy.
+        """
+        mine = holder.own or bool(way and way.base != "clean")
+        names = set(way.choice.fixed or {"default"}) if way else set(holder.policies)
+        if way and way.base == "own":
+            names |= self.own.policies
+        elif way and way.base == "entity":
+            names |= {*self.me["identity_policies"]}
+        others, hidden, blind = self.together(names - {name}, mine)
+        if hidden and not way:
+            # With the rules of the policy itself, which it cannot tell apart.
+            others, blind = holder.rights, not holder.own
+        elif hidden and way.base == "own":
+            others |= self.own.rights
+            blind = False
+        creates = way.creates if way else holder.creates
+        if blind:
+            return ("no policy that it cannot see takes these rights away",)
+        for path in ("auth/token/create", "auth/token/create-orphan") if creates else ():
+            rule, certain = others.find(path)
+            if rule is None or certain and not (rule.denies or rule.denied or rule.wrap or rule.extra):
+                return ()
+        denies = sorted({pattern for pattern, rule in others.rules.items() if rule.denies})
+        denies += sorted(others.vague)
+        if not denies and not creates:
+            return ()
+        what = f", which forbid {shorten(denies, 3)}," if denies else ""
+        return (f"its other policies{what} leave enough",)
+
+    def plan(self, writer, holder, way, name, write):
+        """The steps as dicts. "by" is the number of the step that gave the token for it."""
+        steps, number = [], {id(self.own): 0, id(self.holders[0]): 0}
+
+        def add(step, token, result=None):
+            steps.append({**step.as_dict(), "by": number[id(token)]})
+            # Its entity and groups give the policies to the given token itself.
+            number[id(result)] = 0 if step.do in OWN else len(steps)
+
+        for token in (*writer.chain(), *holder.chain()):
+            if id(token) not in number:
+                add(token.step, token.parent, token)
+        if way:
+            text = f"write a policy {name} that allows everything"
+        else:
+            place = number[id(holder)]
+            owner = "it" if holder is writer else f"the token from step {place}" if place else (
+                "the given token"
+            )
+            text = f"change the policy {name}, which {owner} has, so that it allows everything"
+        add(Step("write_policy", text, *write, policy=name), writer)
+        if way:
+            fixed = way.choice.fixed
+            add(way.make(label(fixed) if fixed is not None else name), holder)
+        # The token that has full control after the last step.
+        gives = 0 if way and way.base == "own" else len(steps)
+        steps[-1]["full_control"] = gives if way else number[id(holder)]
+        steps[-1]["conditions"] += self.barrier(holder, way, name)
+        return steps
+
+    # What it did not follow
+
+    def look_for_doubts(self):
+        """Find rights that could lead further, but that this program does not follow."""
+        server = self.server
+        known = {**{f"auth/{mount}": kind for mount, kind in server.logins.items()}}
+        fine = list(HARMLESS)
+        fine += [path + "*" for path, kind in known.items() if kind in ("userpass", "approle")]
+        for holder in self.holders:
+            for pattern, rule in sorted(holder.rights.rules.items()):
+                if rule.denies:
+                    continue
+                if "read" in rule.caps and any(
+                    meet(tokens(pattern), tokens(path), "x") for path in TELLING
+                ):
+                    self.doubt(f"it can read {pattern}, which holds the data of the whole server")
+                if "delete" in rule.caps and self.forbidden(holder) and any(
+                    meet(tokens(pattern), tokens(top), "x")
+                    for top in ("identity/group/*", "identity/entity/*")
+                ):
+                    self.doubt(f"it can delete at {pattern}, and with it a group that forbids something")
+                if not rule.caps & set(WRITES):
+                    continue
+                if pattern.startswith("auth/") and not any(
+                    meet(tokens(pattern), tokens(path + "*"), "x") for path in known
+                ):
+                    # The server names a login method only to a token that has rights there.
+                    if not holder.own:
+                        self.doubt(
+                            f"it can get the right to write to {pattern}, but not see if there is "
+                            "such a login method"
+                        )
+                    continue
+                if not any(meet(tokens(pattern), tokens(top), "x") for top in SENSITIVE):
+                    continue
+                if not any(covers(path, pattern) for path in fine) or self.odd(pattern, rule, known):
+                    self.doubt(f"it can write to {pattern}, which kelvost does not follow")
+            for name in sorted(holder.policies):
+                for path in "sys/policies/acl/" + name, "sys/policy/" + name:
+                    if self.may(holder, "delete", path) is not False:
+                        self.doubt(f"it can delete its policy {name}, which may forbid something")
+            if not holder.own and not holder.rights.complete:
+                self.doubt(
+                    f"the policy {label(holder.policies)} has a rule with a name that depends on "
+                    "the login"
+                )
+        if self.limited:
+            self.doubt(
+                f"limits on its parameters stop it at {shorten(sorted(self.limited), 3)}, but there "
+                "may be a way around them"
+            )
+        if not self.own.rights.complete:
+            self.doubt(self.me["blind"])
+        if server.cut:
+            self.doubt("there was too much to read, so it stopped")
+        if server.failed:
+            self.doubt(f"the server answered with an error at {shorten(sorted(server.failed), 3)}")
+
+    def odd(self, pattern, rule, known):
+        """Rights on a role that matter, but only in a way that this program does not follow."""
+        if pattern.startswith("auth/token/roles/"):
+            return bool(rule.allowed or rule.denied or rule.required)
+        for path, kind in known.items():
+            if kind == "approle" and pattern.startswith(path + "role/"):
+                parts = pattern[len(path + "role/") :].split("/")
+                if len(parts) == 1:
+                    return bool(rule.allowed or rule.denied or rule.required)
+                return not re.match(r"\*|\+|secret-id|custom-secret-id|role-id|policies", parts[1])
+        return False
+
+
+# Rights to write that do not lead to more rights, or that this program follows to the end.
+HARMLESS = (
+    "auth/token/*", "auth/+/login*", "sys/policies/*", "sys/policy/*", "sys/capabilities*", "sys/internal/*", "sys/leases*", "sys/renew*",
+    "sys/revoke*", "sys/wrapping/*", "sys/tools/*", "sys/control-group/request*", "sys/seal*",
+    "sys/step-down*", "sys/metrics*", "sys/quotas/*", "sys/rotate*", "sys/mounts/*",
+    "sys/config/ui*", "sys/config/cors*", "sys/events/*", "identity/lookup/*",
+    "identity/oidc/provider/*", "identity/oidc/token/*",
+)  # fmt: skip
+SENSITIVE = ("sys/*", "auth/*", "identity/*", "agent-registry/*")
+TELLING = ("sys/raw/*", "sys/storage/raft/snapshot*")
+
+
+def new_first(names):
+    """Names with those in front that change nothing that is there already."""
+    return sorted(names, key=lambda name: name not in FILL)
+
+
+def label(names):
+    names = set(names)
+    return " and ".join(sorted(names - {"default"} or names)) or "none"
+
+
+def policies_of(info):
+    """The policies that a login gives, from what the server says about a role or user."""
+    names = info.get("token_policies") or info.get("policies") or ()
+    return {*names} | (set() if info.get("token_no_default_policy") else {"default"})
+
+
+def creates(info):
+    """Whether the tokens of a role or user can create other tokens."""
+    return not info.get("token_num_uses") and "batch" not in str(info.get("token_type"))
+
+
+def limits_of(info):
+    """Conditions on the tokens of a role or user."""
+    result = []
+    if info.get("token_bound_cidrs"):
+        result.append("it connects from " + " or ".join(map(str, info["token_bound_cidrs"])))
+    if info.get("token_num_uses"):
+        result.append(f"{info['token_num_uses']} uses of the new token are enough")
+    return result
+
+
+# ---------------------------------------------------------------- secrets
+
+
+# What a right on a path of an engine is good for. {} is the name of a role or key, `names` the
+# folder that lists them, and `needs` tells from the settings of the role or key if that works.
+Use = collections.namedtuple("Use", "path cap text names needs")
+
+
+def setting(key, wanted=True):
+    return lambda info: info.get(key) == wanted
+
+
+USES = {
+    "database": (
+        Use("creds/{}", "read", "create database accounts with the role", "roles", None),
+        Use("static-creds/{}", "read", "read the password of the static role", "static-roles", None),
+    ),
+    "pki": (
+        Use("issue/{}", "update", "issue certificates with the role", "roles", None),
+        Use("sign/{}", "update", "sign certificates with the role", "roles", None),
+    ),
+    "ssh": (
+        Use("sign/{}", "update", "sign SSH keys with the role", "roles", setting("key_type", "ca")),
+        Use("creds/{}", "update", "create SSH passwords with the role", "roles",
+            setting("key_type", "otp")),
+    ),
+    "transit": (
+        Use("decrypt/{}", "update", "decrypt with the key", "keys", setting("supports_decryption")),
+        Use("sign/{}", "update", "sign with the key", "keys", setting("supports_signing")),
+        Use("export/encryption-key/{}", "read", "export the encryption key", "keys",
+            lambda info: info.get("exportable") and info.get("supports_encryption")),
+        Use("export/signing-key/{}", "read", "export the signing key", "keys",
+            lambda info: info.get("exportable") and info.get("supports_signing")),
+    ),
+}  # fmt: skip
+SETTINGS = {"transit": "keys/", "ssh": "roles/"}  # what says more about a key or role
+# What it can do with a key-value secret: a word, the folder in version 2, and one of these rights.
+KEY_USES = (
+    ("read", "data/", ("read",)),
+    ("change", "data/", ("create", "update", "patch")),
+    ("delete", "data/", ("delete",)),
+    ("delete", "delete/", ("update",)),
+    ("destroy", "metadata/", ("delete",)),
+    ("destroy", "destroy/", ("update",)),
+    ("read the field names of", "subkeys/", ("read",)),
+)
+KEY_WORDS = tuple(dict.fromkeys(word for word, _, _ in KEY_USES))
+
+
+def secrets(search):
+    """What the given token can do in each secret engine."""
+    result = []
+    own = search.own.rights
+    for mount, kind in sorted(search.server.engines.items()):
+        if kind in ("system", "identity", "cubbyhole", "ns_system", "ns_identity", "ns_cubbyhole",
+                    "agent_registry"):  # fmt: skip
+            continue
+        version = search.server.kv.get(mount)
+        if kind == "kv":
+            entry = kv_reach(search, mount, version)
+        elif kind in USES:
+            entry = {"uses": engine_reach(search, mount, kind)}
+        else:
+            entry = {}
+        entry = {"path": mount, "type": kind, "version": version, **entry}
+        # The rules themselves, for all that cannot be told in names.
+        entry["rules"] = [
+            {
+                "path": pattern,
+                "capabilities": sorted(rule.caps),
+                "wrapped": rule.wrap,
+                "told": told(mount, kind, version, entry, pattern, rule),
+            }
+            for pattern, rule in sorted(own.rules.items())
+            if rule.caps and meet(tokens(pattern), tokens(mount + "*"), "x")
+        ]
+        if own.root:
+            entry["rules"] = [
+                {"path": "*", "capabilities": ["root"], "wrapped": False, "told": False}
+            ]
+        # The server lists a mount only if the token has some right there, or if it is a public one.
+        if (
+            not own.complete
+            or any(rule["capabilities"] != ["deny"] for rule in entry["rules"])
+            or any(entry.get(key) for key in ("keys", "uses"))
+        ):
+            result.append(entry)
+    return result
+
+
+def told(mount, kind, version, entry, pattern, rule):
+    """Whether the names in the report say all that a rule allows."""
+    if rule.wrap or not pattern.startswith(mount):
+        return False
+    caps = rule.caps - {"list", "sudo"}
+    if not caps:
+        return True
+    rest = pattern[len(mount) :]
+    if kind == "kv":
+        if not entry["all_names"] or "create" in caps and rest.endswith(("*", "+")):
+            return False
+        return version != 2 or any(
+            rest.startswith(folder) and caps <= {"create", *some, "read"} | data_rights(folder)
+            for _, folder, some in KEY_USES
+        )
+    for use in USES.get(kind, ()):
+        before, after = use.path.split("{}")
+        if rest.startswith(before) and rest.endswith(after) and caps - {"create"} == {use.cap}:
+            return any(use.text == one["can"] for one in entry["uses"])
+    folders = {use.names for use in USES.get(kind, ())}
+    return caps == {"read"} and rest.split("/")[0] in folders  # only settings
+
+
+def data_rights(folder):
+    return {"read", "create", "update", "patch", "delete"} if folder == "data/" else set()
+
+
+def kv_reach(search, mount, version):
+    """The names in a key-value engine and what the token can do with each of them."""
+    lists = mount + ("metadata/" if version == 2 else "")
+    starts = [""] if search.own.rights.root or not search.own.rights.complete else []
+    for pattern, rule in search.own.rights.rules.items():
+        if "list" in rule.caps:
+            path = meet(tokens(pattern), tokens(lists + "*"), "")
+            if path is not None and "+" not in pattern:
+                folder = path[len(lists) :]
+                starts.append(folder if folder.endswith("/") else folder[: folder.rfind("/") + 1])
+                if folder and not folder.endswith("/"):
+                    starts.append(folder + "/")
+            elif path is not None:
+                starts.append("")
+    keys, folders, refused, seen = [], sorted(set(starts), reverse=True), [], set()
+    whole = True
+    while folders:
+        folder = folders.pop()
+        if folder in seen or len(keys) >= MOST_KEYS:
+            search.server.cut = search.server.cut or folder not in seen
+            continue
+        seen.add(folder)
+        names = search.server.names(lists + folder)
+        if names is None:
+            refused.append(folder)
+            continue
+        whole = whole and search.whole_list(lists + folder)
+        for name in names:
+            if name.endswith("/"):
+                folders.append(folder + name)
+            else:
+                keys.append(folder + name)
+    keys = sorted(set(keys))
+    uses = [
+        (word, mount + (folder if version == 2 else ""), some)
+        for word, folder, some in KEY_USES if version == 2 or folder == "data/"
+    ]  # fmt: skip
+    # Only folders on which the token may have a right at all.
+    uses = [
+        use for use in uses
+        if not search.own.rights.complete or search.own.rights.root or any(
+            rule.caps & set(use[2]) and meet(tokens(pattern), tokens(use[1] + "*"), "x")
+            for pattern, rule in search.own.rights.rules.items()
+        )
+    ]  # fmt: skip
+    search.ask_server([before + key for before in dict.fromkeys(use[1] for use in uses) for key in keys])
+    found = []
+    for key in keys:
+        can = []
+        for word, before, some in uses:
+            may = search.ask_server([before + key])[0]
+            rule, _ = search.own.rights.find(before + key)
+            if may is None:
+                may = rule.caps if rule else frozenset()
+            if ("root" in may or may & set(some)) and word not in can:
+                # The rule asks for a wrapped answer, so a plain request is refused.
+                can.append(word if not (rule and rule.wrap) else f"{word} (only wrapped)")
+        found.append({"name": key, "can": can})
+    complete = "" in seen and not refused and not search.server.cut and whole
+    return {"keys": found, "all_names": complete}
+
+
+def engine_reach(search, mount, kind):
+    """What the token can do with each role or key of an engine."""
+    own, wanted = search.own.rights, []
+    for use in USES[kind]:
+        before, after = (mount + use.path).split("{}")
+        names, all_of_them = search.listed(mount + use.names)
+        names = dict.fromkeys(names)
+        for pattern, rule in () if all_of_them else own.rules.items():
+            if use.cap not in rule.caps:
+                continue
+            base = tuple(before) + (("+",),) + tuple(after)
+            one, two = (meet(tokens(pattern), base, word) for word in FILL)
+            if one and one == two:
+                names[one[len(before) : len(one) - len(after)]] = None
+            elif one:
+                # Any name that fits, which it does not know.
+                wanted.append((use, None, pattern, one))
+        wanted += [(use, name, before + name + after, before + name + after) for name in names if name]
+    search.ask_server([path for *_, path in wanted])
+    result = []
+    for use, name, shown, path in wanted:
+        answer = search.may(search.own, use.cap, path)
+        if answer is False:
+            continue
+        conditions = list(answer)
+        if name is None:
+            name = f"any that fits {shown}"
+        elif use.needs:
+            info = search.look(mount + SETTINGS[kind] + name)
+            if info and not use.needs(info):
+                continue
+            if not info:
+                conditions.append("its settings allow it")
+        entry = {"can": use.text, "name": name, "path": shown, "conditions": conditions}
+        if entry not in result:
+            result.append(entry)
+    return result
+
+
+# ---------------------------------------------------------------- the whole answer
+
+
+def examine(server, spend=False):
+    """Everything that this program finds out, as a dict."""
+    status, seal = server.ask("GET", "sys/seal-status")
+    if not isinstance(seal, dict) or "sealed" not in seal:
+        raise Failure(f"{server.name} does not answer like Vault or OpenBao")
+    if seal["sealed"]:
+        raise Failure(f"{server.name} is sealed")
+    version = str(seal.get("version") or "")
+    # This costs no use of the token. A wrapping token has only one, and the secret goes with it.
+    status, _ = server.ask("POST", "sys/wrapping/lookup", {"token": server.token})
+    if status == 200:
+        raise Failure(
+            "this is a wrapping token. It can be used only once, to unwrap what it holds, so kelvost "
+            "leaves it alone"
+        )
+    status, me = server.ask("GET", "auth/token/lookup-self")
+    if not me:
+        # A token without the right to look itself up gets the same answer as a wrong one.
+        me = None
+        if not spend:
+            raise Failure(
+                "the server refuses to say anything about this token. It is wrong or expired, or it "
+                "may not look itself up.\nIn the last case, nothing tells if it can be used only a "
+                "few times. To go on anyway, add --spend-uses."
+            )
+    if me and isinstance(me.get("num_uses"), int) and me["num_uses"] < 0:
+        raise Failure("this token had only one use left, and asking what it is took that one")
+    if me and me.get("num_uses"):
+        if not spend:
+            raise Failure(
+                f"this token can be used only a few more times ({me['num_uses']}), and every "
+                "request costs one use.\nIt is revoked after the last one. To go on anyway, add "
+                "--spend-uses."
+            )
+        server.uses = int(me["num_uses"])
+    status, mounts = server.ask("GET", "sys/internal/ui/mounts")
+    if status != 200 or mounts is None:
+        mounts = {}
+    status, shown = server.ask("GET", "sys/internal/ui/resultant-acl")
+    shown = shown if status == 200 else None
+    # The list of mounts needs no right of its own, only a token that is valid.
+    if me is None and shown is None and not mounts.get("secret") and not mounts.get("auth"):
+        raise Failure(
+            "the server refuses this token. It is wrong or expired, or it may not use anything, "
+            "not even look at itself"
+        )
+    build = json.dumps(mounts)
+    product = "OpenBao" if "builtin.bao" in build else "Vault" if "builtin.vault" in build else ""
+    mounts = {
+        word: {path: info for path, info in table_of(mounts.get(word)).items() if isinstance(info, dict)}
+        for word in ("secret", "auth")
+    }
+    for path, info in mounts["secret"].items():
+        server.engines[path] = kind = "kv" if info.get("type") == "generic" else info.get("type")
+        if kind == "kv":
+            two = str((info.get("options") or {}).get("version")) == "2"
+            server.kv[path] = 2 if two else 1
+    for path, info in mounts["auth"].items():
+        server.logins[path] = info.get("type")
+
+    known = me or {}
+    entity = known.get("entity_id") or ""
+    facts = {
+        "entity": entity,
+        "identity_policies": known.get("identity_policies") or [],
+        "names": {"identity.entity.id": entity} if entity else {},
+        "blind": "it cannot see all of its own rights",
+    }
+    server.sure_lists = product == "Vault"
+    search = Search(server, facts)
+    rights = rights_shown(shown) if shown else Rights()
+    plus = any(is_plus(pattern) for pattern in rights.rules)
+    enterprise = "+ent" in version or "+hsm" in version
+    numbers = tuple(int(part) for part in re.findall(r"\d+", version)[:2])
+    rights.complete = shown is not None and (
+        rights.root or plus or (product == "Vault" and numbers >= (1, 21))
+    )
+    if shown is not None and not rights.complete:
+        facts["blind"] = "this server does not show it those of its own rules that contain a +"
+    release = [int(part) for part in re.findall(r"\d+", version)[:3]]
+    if product == "Vault":
+        server.lowers = release >= [2, 2]
+    else:
+        server.lowers = release >= [2, 6, 3]
+        server.patches = release >= [2, 6]
+    # A login of userpass or AppRole that gave the token.
+    found = re.fullmatch(r"auth/(.+/)login(?:/([^/]+))?", str(known.get("path") or ""))
+    who = found and (found[2] or (known.get("meta") or {}).get("role_name"))
+    facts["login"] = ("auth/" + found[1], str(who).lower()) if who else (None, None)
+    direct = list(known.get("policies") or ())
+    policies = [*direct, *facts["identity_policies"]]
+    batch = known.get("type") == "batch"
+    creates_tokens = not batch and not known.get("num_uses")
+    search.own = Holder(
+        rights, policies, entity=bool(entity), creates=creates_tokens, direct=direct
+    )
+    if rights.root:
+        search.hides_limits = False
+    else:
+        if entity:
+            info = search.look(f"identity/entity/id/{entity}")
+            if info:
+                facts["names"]["identity.entity.name"] = info.get("name") or ""
+                for key, value in (info.get("metadata") or {}).items():
+                    facts["names"]["identity.entity.metadata." + key] = value
+        own_texts(search, rights, shown is not None and bool(policies))
+        search.hides_limits = enterprise or (
+            not facts.get("texts")
+            and (not rights.complete or product != "Vault" and not (2, 0) <= numbers < (2, 7))
+        )
+    if me is None:
+        search.doubt("it cannot see its own policies")
+    steps = search.run()
+    if me is None and steps is None:
+        search.doubt("it cannot see which policies it has")
+    status, spaces = server.ask("GET", "sys/internal/ui/namespaces")
+    for space in filter(None, (spaces or {}).get("keys") or () if status == 200 else ()):
+        search.doubt(f"it has rights in the namespace {space}, which kelvost does not check")
+    if enterprise and steps is None:
+        search.doubt("this is an Enterprise version, on which kelvost was never tried")
+    if steps and server.uses is not None:
+        steps[0]["conditions"].append(f"the {server.uses} uses that this token has left are enough")
+    if steps is None:
+        verdict = "not certain" if search.reasons else "no"
+    else:
+        verdict = "not certain" if any(step["conditions"] for step in steps) else "yes"
+    return {
+        "server": server.name,
+        "product": product or None,
+        "version": version,
+        "name": known.get("display_name"),
+        "policies": sorted(set(policies)),
+        "full_control": {
+            "answer": verdict,
+            "root": search.own.rights.root,
+            "steps": steps,
+            "reasons": list(search.reasons) if steps is None else [],
+        },
+        "secrets": secrets(search),
+        "sees_all_rules": search.own.rights.complete,
+        "stopped_early": server.cut,
+        "errors": sorted(server.failed),
+        "lists_may_be_short": not (server.sure_lists or search.own.rights.root or facts.get("texts")),
+        "notes": list(search.notes),
+        "requests": server.sent,
+    }
+
+
+def table_of(value):
+    return value if isinstance(value, dict) else {}
+
+
+def own_texts(search, rights, comparable):
+    """Use the policies of the token, if it can read them, to fill in what the server hides."""
+    names = search.own.policies
+    if not names:
+        return
+    whole = Rights()
+    for name in sorted(names):
+        text = search.policy(name, True)
+        if text is None:
+            return
+        whole |= text
+    plain = {pattern: rule.caps for pattern, rule in rights.rules.items() if not is_plus(pattern)}
+    read = {pattern: rule.caps for pattern, rule in whole.rules.items() if not is_plus(pattern)}
+    if comparable and plain != read:
+        return  # the token has rules from somewhere else
+    if rights.complete and not whole.complete:
+        return
+    rights.rules = whole.rules
+    rights.vague = whole.vague
+    rights.complete = whole.complete
+    rights.find.cache_clear()
+    search.me["texts"] = whole.complete
+
+
+# ---------------------------------------------------------------- output
+
+
+def clean(text):
+    """Text from the server without characters that could upset a terminal."""
+    return "".join(letter if letter.isprintable() else "?" for letter in str(text))
+
+
+def shorten(names, most=8):
+    names = list(names)
+    more = f" and {len(names) - most} more" if len(names) > most else ""
+    return ", ".join(names[:most]) + more
+
+
+def show(report):
+    lines = []
+    out = lines.append
+    server = f"{report['product'] or 'Vault or OpenBao'} {report['version']}".strip()
+    out(f"{report['name'] or 'A token'} on {report['server']} ({server})")
+    out(f"Policies: {', '.join(report['policies']) or 'not visible'}")
+    out("")
+    control = report["full_control"]
+    out("Full control: " + {"yes": "YES", "no": "no"}.get(control["answer"], "NOT CERTAIN"))
+    if control["root"]:
+        out("  It is a root token.")
+    last = 0
+    for number, step in enumerate(control["steps"] or (), 1):
+        token = ""
+        if step["by"] != last:
+            token = f" (with the token from step {step['by']})" if step["by"] else (
+                " (with its own token)"
+            )
+        out(f"  {number}. {step['text']}{token}")
+        needs = {}
+        for need in step["needs"]:
+            needs.setdefault(need["path"], []).append(need["capability"])
+        out("       with " + ", ".join(f"{'+'.join(c)} on {p}" for p, c in needs.items()))
+        for condition in dict.fromkeys(step["conditions"]):
+            out(f"       if {condition}")
+        last = 0 if step["do"] in OWN else step["by"] if step["do"] == "write_policy" else number
+    if control["reasons"]:
+        out("  It found no way, but cannot rule it out:")
+        for reason in control["reasons"][:12]:
+            out(f"    - {reason}")
+        if len(control["reasons"]) > 12:
+            out(f"    - and {len(control['reasons']) - 12} more, see --json")
+    elif control["answer"] == "no":
+        out("  It sees all its rights, and none of them leads there.")
+        if report["secrets"]:
+            out("  A secret that it can read may still hold a stronger token or password.")
+    out("")
+    if not report["secrets"]:
+        out("Secrets it can reach: none that it can see")
+    else:
+        out("Secrets it can reach" + (" without the steps above" if control["steps"] else ""))
+    for engine in report["secrets"]:
+        version = f" version {engine['version']}" if engine["version"] else ""
+        out(f"  {engine['path']} ({engine['type']}{version})")
+        told = False
+        for word in KEY_WORDS:
+            names = [key["name"] for key in engine.get("keys", ()) if word in key["can"]]
+            if names:
+                told = True
+                out(f"    {word} {len(names)}: {shorten(names)}")
+        only = [key["name"] for key in engine.get("keys", ()) if not key["can"]]
+        if only:
+            told = True
+            out(f"    see only the name of {len(only)}: {shorten(only)}")
+        groups = {}
+        for use in engine.get("uses", ()):
+            groups.setdefault((use["can"], tuple(use["conditions"])), []).append(use["name"])
+        for (text, conditions), names in groups.items():
+            told = True
+            end = f" (if {' and '.join(conditions)})" if conditions else ""
+            out(f"    {text}: {shorten(names)}{end}")
+        if not engine["rules"] and not told:
+            out("    maybe something, but it cannot see what")
+        rules = [rule for rule in engine["rules"] if not rule["told"]]
+        if rules and told:
+            out("    Other rules that it has there:")
+        for rule in rules:
+            wrapped = " (only wrapped)" if rule["wrapped"] else ""
+            out(f"    {', '.join(rule['capabilities'])} on {rule['path']}{wrapped}")
+    if not report["sees_all_rules"]:
+        out("")
+        out("It cannot see all of its own rules, so it may reach more than this.")
+    if report["lists_may_be_short"] and report["secrets"]:
+        out("")
+        out("OpenBao can leave names out of a list without saying so, so there may be more.")
+    if report["errors"]:
+        out("")
+        out(f"The server answered with an error at {shorten(report['errors'], 3)}.")
+    if report["stopped_early"]:
+        out("")
+        out("There was too much to read, so this is not everything.")
+    for note in report["notes"]:
+        out(f"Note: {note}")
+    print("\n".join(map(clean, lines)))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="kelvost",
+        description="Show how far one HashiCorp Vault or OpenBao token can reach. It only reads. "
+        "Use it only on systems that you own or are allowed to test.",
+    )
+    parser.add_argument("address", help="for example https://vault.example.com:8200")
+    parser.add_argument("--ca-cert", metavar="FILE", help="trust the certificates in this file")
+    parser.add_argument(
+        "-k", "--insecure", action="store_true", help="accept any certificate, only for a test network"
+    )
+    parser.add_argument(
+        "--spend-uses",
+        action="store_true",
+        help="go on with a token that can be used only a few more times",
+    )
+    parser.add_argument("--json", action="store_true", help="print the result as JSON")
+    args = parser.parse_args(argv)
+    # The token is never an argument, because others could see it in the list of processes.
+    token = os.environ.get("VAULT_TOKEN") or os.environ.get("BAO_TOKEN")
+    if not token:
+        try:
+            token = getpass.getpass("Token: ")
+        except EOFError:
+            raise Failure("there is no token") from None
+    token = token.strip()
+    if not token or not token.isascii() or not token.isprintable():
+        raise Failure("this is not a token")
+    server = Server(args.address, token, args.insecure, args.ca_cert)
+    if not server.secure and server.host not in ("localhost", "127.0.0.1", "::1"):
+        print("Warning: http:// sends the token unencrypted.", file=sys.stderr)
+    report = examine(server, args.spend_uses)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        show(report)
+
+
+def _run():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):  # a name may not fit the encoding of a file
+            stream.reconfigure(errors="backslashreplace")
+    try:
+        main()
+    except Failure as error:
+        sys.exit("kelvost: " + "\n".join(map(clean, str(error).split("\n"))))
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except OSError as error:
+        # A program such as head has read enough. Windows calls this an invalid argument.
+        if error.errno not in (errno.EPIPE, errno.EINVAL):
+            raise
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    except Exception as error:
+        # Without the text of the error, because it could hold anything that the server sent.
+        place = error.__traceback__
+        while place.tb_next:
+            place = place.tb_next
+        sys.exit(
+            f"kelvost: a mistake in kelvost, or a server that answers in an unknown way "
+            f"({type(error).__name__} in line {place.tb_lineno}). Please report it."
+        )
+
+
+if __name__ == "__main__":
+    _run()
