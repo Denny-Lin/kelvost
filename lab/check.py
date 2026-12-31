@@ -280,6 +280,10 @@ def attack(lab, token, case):
             do(f"identity/group/id/{group}", method="DELETE")
         for name in policies:
             do(f"sys/policies/acl/{name}", body)
+        for user in users:
+            if do(f"auth/userpass/users/{user}", method="DELETE"):
+                do(f"auth/userpass/users/{user}", {"password": "pw", **more})
+                do(f"auth/userpass/login/{user}", {"password": "pw"}, now="")
         if any(controls(lab, one) for one in found):
             return True
     return False

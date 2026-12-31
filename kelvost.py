@@ -125,6 +125,7 @@ class Server:
         self.renames = False  # whether it changes parameters to their new names before that
         self.lowers = self.lowers_roles = False
         self.lowers_identity = False  # the same for the names of entities and groups
+        self.at_names = False  # whether a user can have a name with @
         self.patches = False  # whether a policy can be changed with "patch"
         self.cut = False  # it stopped asking because of a limit of its own
 
@@ -601,16 +602,14 @@ class Rule:
                     if fits(value, self.allowed[key]) is False:
                         return True
                     unsure = unsure or fits(value, self.allowed[key]) is None
-        if unsure:
-            return "the limits on its parameters let the values through"
         missing = sorted(self.required - set(data))
-        if missing:
-            return f"the request may also name {', '.join(missing)}, which the policy requires"
-        if self.extra:
-            return self.extra
-        if self.wrap:
-            return "a wrapped answer is enough"
-        return False
+        texts = [
+            "the limits on its parameters let the values through" if unsure else "",
+            f"the request may also name {', '.join(missing)}, which the policy requires" if missing else "",
+            self.extra or "",
+            "a wrapped answer is enough" if self.wrap else "",
+        ]
+        return " and ".join(filter(None, texts)) or False
 
 
 def fits(value, wanted):
@@ -625,7 +624,7 @@ def fits(value, wanted):
         return None if near else False
     if isinstance(value, str):
         return any(isinstance(item, str) and matches(item, value, True) for item in wanted)
-    return value in wanted
+    return any(item == value and isinstance(item, bool) == isinstance(value, bool) for item in wanted)
 
 
 TWINS = {"policies": "token_policies", "token_policies": "policies"}  # two names of a parameter
@@ -942,11 +941,12 @@ class Choice:
         self.allowed = allowed  # None if any name will do
         self.globs = tuple(globs)
         self.denied = tuple(denied)
+        self.added = False  # whether default is only allowed because the server adds it
 
     def key(self):
         """The same for two choices that take the same names."""
         some = (one if one is None else frozenset(one) for one in (self.fixed, self.allowed))
-        return *some, self.globs, self.denied, self.subset
+        return *some, self.globs, self.denied, self.subset, self.added
 
     def takes(self, name):
         if name in NOT_ASSIGNABLE:
@@ -1142,6 +1142,10 @@ class Search:
         if not holder.rights.complete:
             names.update(dict.fromkeys(FILL))
         names.pop("", None)
+        if before.startswith("auth/"):
+            # Users and roles cannot have every name. A "*" that is not at the end of a rule is only a letter.
+            letters = "[a-zA-Z0-9_.@-]" if self.server.at_names else "[a-zA-Z0-9_.-]"
+            names = [name for name in names if re.fullmatch(rf"(?!\W){letters}*(?<!\W)", name)]
         if holder.own and not holder.rights.complete:
             self.ask_server([before + name + after for name in names])
         return list(names)
@@ -1274,7 +1278,9 @@ class Search:
         """Whether something is there: True, False or None."""
         names, all_of_them = listed
         name = path.rpartition("/")[2]
-        if name.lower() in in_lower_case(tuple(names)):
+        if name in names or (
+            not path.startswith("auth/token/") and name.lower() in in_lower_case(tuple(names))
+        ):
             return True
         if all_of_them:
             return False
@@ -1312,6 +1318,10 @@ class Search:
                     else:
                         found[1].append(condition)
                 return found, data, there
+        if there is not False and any(
+            self.can(holder, ("create", path, data), ("delete", path, None)) for data in options
+        ):
+            self.doubt(f"it can delete {path} and write it anew")
         return None
 
     def adds_default(self, path, there):
@@ -1328,7 +1338,7 @@ class Search:
             info.get(key)
             for key in (
                 "disallowed_policies", "disallowed_policies_glob", "allowed_policies_glob",
-                "secret_id_bound_cidrs",
+                "secret_id_bound_cidrs", "token_strictly_bind_ip",
             )
         )
 
@@ -1367,6 +1377,7 @@ class Search:
 
                 def make(name, found=found, path=path, alone=alone, few=choice.subset):
                     text = f"create a token with {'only ' if few else ''}the policy {name}"
+                    text += " and no_parent=true" if alone and holder.entity else ""
                     return Step(
                         "create_token", text, *found, path=path, policy=name, no_parent=alone,
                         policies=name.split(" and "),
@@ -1396,10 +1407,13 @@ class Search:
                 needs, conditions = write[0][0] + use[0], write[0][1] + use[1]
 
                 orphan = "orphan" in write[1]
+                there = write[2] is not False and self.look(f"{folder}/{role}") or {}
+                stays = bool(there.get("orphan"))  # it is one already
 
                 def make(name, role=role, needs=needs, conditions=conditions, orphan=orphan):
                     text = (
-                        f"write the token role {role} so that it allows the policy {name}, "
+                        f"write the token role {role} so that it allows the policy {name}"
+                        f"{' and has orphan=true' if orphan and holder.entity else ''}, "
                         "and create a token with it"
                     )
                     return Step(
@@ -1407,7 +1421,7 @@ class Search:
                         orphan=orphan,
                     )  # fmt: skip
 
-                base = "clean" if orphan or not holder.entity else "entity"
+                base = "clean" if orphan or stays or not holder.entity else "entity"
                 more = {"policies": ANY, "no_default_policy": True}
                 avoid = without_default(
                     "request", self.can(holder, ("update", f"auth/token/create/{role}", more))
@@ -1445,6 +1459,9 @@ class Search:
             no_default = bool(data.get("token_no_default_policy"))
             denied_globs = data.get("disallowed_policies_glob") or []
             conditions = list(bare[1]) + limits_of(data)
+            added = bool(allowed or globs) and not (
+                "default" in allowed or any(matches(glob, "default", True) for glob in globs)
+            )
             if not no_default and (allowed or globs):
                 allowed = allowed + ["default"]
             if allowed or globs or denied or denied_globs:
@@ -1472,10 +1489,13 @@ class Search:
             if not found:
                 # Without naming policies, the token gets all that the role allows by name.
                 if data.get("allowed_policies") or globs:
-                    allowed = [name for name in allowed if name != "default" or choice.takes(name)]
+                    # The server fails if the role itself allows and forbids default.
+                    own = data.get("allowed_policies") or []
+                    allowed = [name for name in allowed if name != "default" or name in own or choice.takes(name)]
                 if not allowed or not all(map(choice.takes, allowed)):
                     continue
                 choice = Choice(fixed=allowed)
+            choice.added = added
 
             batch = str(data.get("token_type")) in ("batch", "default-batch")
             asks = data.get("token_type") == "default-batch"  # it has to ask for a normal token
@@ -1486,6 +1506,7 @@ class Search:
 
             def make(name, role=role, needs=bare[0], conditions=conditions, found=found, asks=asks):
                 text = f"create a token with the policy {name} from the token role {role}"
+                text += "" if found else ", without naming a policy"
                 return Step(
                     "use_token_role", text + (" and type=service" if asks else ""), needs, conditions,
                     role=role, policy=name, names_policy=bool(found), service=asks,
@@ -1649,7 +1670,8 @@ class Search:
     def userpass_ways(self, holder, mount):
         folder = mount + "users"
         listed = self.listed(folder)
-        names = new_first(self.fill(holder, folder + "/", known=listed[0]))
+        found = self.fill(holder, folder + "/", known=listed[0])
+        names = new_first(dict.fromkeys(map(str.lower, found)))  # the server does that, too
         self.ask_ahead(holder, (folder + "/", names, ("", "/password", "/policies")))
         written = False
         for user in names:
@@ -1995,6 +2017,14 @@ class Search:
     def follow(self, holder, way, names):
         """Add the tokens that a way gives with these policies, with and without the policy default."""
         bare = names - {"default"}
+        # If it asks for default alone and for no default, it gets none, but those of the entity stay.
+        if way.avoid and not bare and way.base == "entity":
+            if not self.narrows(frozenset(self.me["identity_policies"])):
+                pass
+            elif way.choice.added:  # the server refuses that, but may not if the request names no policy
+                self.doubt("it may create a token that has only the policies of its entity")
+            else:
+                self.add_token(holder, way, names, bare, way.avoid)
         if not way.default:
             self.add_token(holder, way, names, names)
             return
@@ -2573,6 +2603,8 @@ def kv_reach(search, mount, version):
         (word, mount + (folder if version == 2 else ""), some)
         for word, folder, some in KEY_USES if version == 2 or folder == "data/"
     ]  # fmt: skip
+    if version == 1:  # it has no patch
+        uses = [(word, before, tuple(cap for cap in some if cap != "patch")) for word, before, some in uses]
     # Only folders on which the token may have a right at all.
     uses = [
         use for use in uses
@@ -2590,11 +2622,18 @@ def kv_reach(search, mount, version):
             rule, _ = search.own.rights.find(before + key)
             if may is None:
                 may = rule.caps if rule else frozenset()
+            sends = {"change": {"data": ANY}}.get(word, {})
+            sends = sends if version == 2 else {}
+            if rule and word == "change" and ("*" in rule.denied or rule.refuses(sends) is True):
+                continue
             if "root" in may or may & set(some):
                 # The rule asks for a wrapped answer, so a plain request is refused.
                 end = " (only wrapped)" if rule and rule.wrap else ""
-                if rule and rule.required:
-                    end += f" (only if the request names {', '.join(sorted(rule.required))})"
+                if before.endswith(("/delete/", "/undelete/", "/destroy/")):
+                    sends = {"versions": ANY}
+                missing = sorted(rule.required - set(sends)) if rule else ()
+                if missing:
+                    end += f" (only if the request names {', '.join(missing)})"
                 can.append(word + (APPROVED if rule and rule.extra == APPROVAL else end))
         found.append({"name": key, "can": list(dict.fromkeys(can))})
     complete = "" in seen and not refused and not search.server.cut and whole
@@ -2603,11 +2642,12 @@ def kv_reach(search, mount, version):
 
 def engine_reach(search, mount, kind):
     """What the token can do with each role or key of an engine."""
-    own, wanted = search.own.rights, []
+    own, wanted, unsure = search.own.rights, [], set()
     for use in USES[kind]:
         before, after = (mount + use.path).split("{}")
         names, all_of_them = search.listed(mount + use.names)
         names = dict.fromkeys(names)
+        listed = set(names)
         for pattern, rule in () if all_of_them else own.rules.items():
             if use.cap not in rule.caps:
                 continue
@@ -2619,6 +2659,7 @@ def engine_reach(search, mount, kind):
                 # Any name that fits, which it does not know.
                 wanted.append((use, None, pattern, one))
         wanted += [(use, name, before + name + after, before + name + after) for name in names if name]
+        unsure.update((use, name) for name in names if name not in listed)
     search.ask_server([path for *_, path in wanted])
     result = []
     for use, name, shown, path in wanted:
@@ -2634,6 +2675,10 @@ def engine_reach(search, mount, kind):
                 continue
             if not info:
                 conditions.append("its settings allow it")
+            elif (use, name) in unsure:
+                unsure.remove((use, name))
+        if (use, name) in unsure:
+            conditions.append("it exists")
         entry = {"can": use.text, "name": name, "path": shown, "conditions": conditions}
         if entry not in result:
             result.append(entry)
@@ -2732,6 +2777,7 @@ def examine(server, spend=False):
         server.lowers = server.lowers_roles = release >= [2, 1, 2]
         server.lowers_identity = release >= [2, 2, 0]
     else:
+        server.at_names = True
         server.renames = release >= [2, 7, 4]
         server.lowers = release >= [2, 6, 3]
         server.lowers_roles = release >= [2, 7, 2] or [2, 6, 5] <= release < [2, 7]

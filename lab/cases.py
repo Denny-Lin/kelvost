@@ -336,6 +336,27 @@ def named_default(lab):
     })  # fmt: skip
 
 
+def only_the_entity(lab):
+    """A user whose rights all come from its entity, but the policy default takes one away."""
+    old = lab.good("GET", "sys/policies/acl/default")["data"]["policy"]
+    lab.good("PUT", "sys/policies/acl/default", {"policy": old + rule("auth/token/roles/ed", "deny")})
+    lab.good("PUT", "sys/policies/acl/entity-only", {
+        "policy": rule("auth/token/roles/ed", "create", "read", "update")
+        + rule("auth/token/create/ed", "update") + rule("auth/token/create/plain", "update")
+        + rule("auth/token/roles/plain", "read") + rule("auth/token/roles", "list") + SEE,
+    })  # fmt: skip
+    lab.good("POST", "auth/token/roles/plain", {"allowed_policies": ["default"]})
+    lab.good("POST", "auth/userpass/users/carol", {"password": "secret-carol", "token_policies": []})
+    lab.good("POST", "identity/entity/name/carol", {"policies": ["entity-only"]})
+
+
+def forbidden_default(lab):
+    """A token role that allows the policy default and forbids it."""
+    lab.good("POST", "auth/token/roles/odd", {
+        "allowed_policies": ["platform-admin", "default"], "disallowed_policies": ["default"],
+    })  # fmt: skip
+
+
 def batch_logins(lab):
     """A login method that gives tokens that cannot create others."""
     old = lab.good("GET", "sys/policies/acl/default")["data"]["policy"]
@@ -756,6 +777,22 @@ ALL = [
     Case("upper-reset", "it may reset a password, but only with the name in upper case",
          text=rule("auth/userpass/users/ALICE/password", "update")
          + rule("auth/userpass/users/alice", "read") + SEE, blind="same"),
+    Case("upper-user", "a rule for a user with a name in upper case",
+         text=rule("auth/userpass/users/Dave", "create", "update") + rule("auth/userpass/users", "list")
+         + SEE + SEE_MFA, want="upper", works=True),
+    Case("star-user", "a rule with a star that is not at the end", blind="same",
+         text=rule("auth/userpass/users/*-dev", "create", "update") + rule("auth/userpass/users", "list")
+         + rule("auth/token/roles/*-dev", "create", "update") + rule("auth/token/create/*-dev", "update")
+         + rule("auth/token/roles", "list") + SEE + SEE_MFA),
+    Case("write-anew", "it may delete a user and create it, but not change it", want="not certain",
+         text=rule("auth/userpass/users/bob", "create", "read", "delete")
+         + rule("auth/userpass/users", "list") + SEE + SEE_MFA, blind="same", taken=True),
+    Case("only-the-entity", "a user whose rights all come from its entity", login="carol",
+         setup=only_the_entity, want="yes", blind="same"),
+    Case("odd-role", "a role that allows and forbids default, and the token may not name a policy",
+         text=rule("auth/token/create/odd", "update", more='denied_parameters = { "policies" = [] }')
+         + rule("auth/token/roles/odd", "read") + SEE, setup=forbidden_default, blind="same",
+         want="not certain"),
     # Special tokens
     Case("no-default", "a token that cannot see anything about itself", policies=["orders"],
          no_default_policy=True, want="not certain", options=["--spend-uses"]),

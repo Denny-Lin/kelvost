@@ -940,6 +940,86 @@ class Care(unittest.TestCase):
 
 
 
+class Names(unittest.TestCase):
+    """Rules that never fit a request, and other rare settings."""
+
+    MORE = SEE + rule("identity/mfa/login-enforcement", "list")
+
+    def answer(self, text, reads=None, lists=None, policies=(), me=None, own=("mine",), **more):
+        server = Fake({"mine": text + self.MORE, "admin": ADMIN, **dict(policies)}, list(own), reads, lists, **more)
+        server.me.update(me or {})
+        return kelvost.examine(server)["full_control"]
+
+    def test_a_rule_for_a_user_in_upper_case(self):
+        text = rule("auth/userpass/users/Bob", "create", "update") + rule("auth/userpass/users", "list")
+        for version, plugin in ("2.2.2", "vault"), ("2.7.4", "bao"):
+            self.assertEqual(self.answer(text, version=version, plugin=plugin)["answer"], "no")
+
+    def test_a_star_inside_a_name(self):
+        for name in "*-dev", "svc-*-x", "a-", "a b":
+            for folder in "auth/userpass/users", "auth/approle/role", "auth/token/roles":
+                text = rule(f"{folder}/{name}", "create", "update") + rule(folder, "list")
+                text += rule(f"auth/token/create/{name}", "update")
+                self.assertEqual(self.answer(text)["answer"], "no", (folder, name))
+        text = rule("auth/userpass/users/svc-*", "create") + rule("auth/userpass/users", "list")
+        self.assertEqual(self.answer(text)["answer"], "yes")
+
+    def test_delete_and_write_anew(self):
+        for path in "auth/userpass/users/bob", "auth/token/roles/bob", "auth/approle/role/bob":
+            text = rule(path, "create", "delete", "read") + rule(path.rpartition("/")[0], "list")
+            text += rule("auth/token/create/bob", "update")
+            result = self.answer(
+                text, {path: {"token_policies": ["x"], "allowed_policies": ["x"]}},
+                {path.rpartition("/")[0]: ["bob"]},
+            )  # fmt: skip
+            self.assertEqual(result["answer"], "not certain", path)
+            self.assertIn("anew", str(result))
+
+    def test_a_role_that_allows_and_forbids_default(self):
+        text = rule("auth/token/create/ops", "update", more='denied_parameters = {"policies" = []}')
+        text += rule("auth/token/roles/ops", "read")
+        for denied, wanted in (["default"], None), ([], "yes"):
+            role = {"allowed_policies": ["admin", "default"], "disallowed_policies": denied}
+            result = self.answer(text, {"auth/token/roles/ops": role})
+            self.assertEqual(result["answer"] == "yes", wanted == "yes")
+
+    def test_only_policies_of_the_entity(self):
+        """A token without any policy of its own still has those of its entity."""
+        text = rule("auth/token/roles/ed", "create", "update", "read") + rule("auth/token/create/*", "update")
+        text += rule("auth/token/roles/r", "read") + rule("auth/token/roles", "list")
+        for allowed, wanted in (["default"], "yes"), (["x"], "not certain"):
+            result = self.answer(
+                text, {"auth/token/roles/r": {"allowed_policies": allowed}}, {"auth/token/roles": ["r"]},
+                {"default": rule("auth/token/roles/ed", "deny"), "x": rule("auth/token/roles/ed", "deny")},
+                {"policies": ["default"], "identity_policies": ["mine"], "entity_id": "e1"}, ["default", "mine"],
+            )  # fmt: skip
+            self.assertEqual(result["answer"], wanted)
+            if wanted == "yes":
+                self.assertEqual(result["steps"][0]["do"], "use_token_role")
+
+    def test_the_steps_name_what_leaves_the_entity(self):
+        text = rule("auth/token/create", "update", "sudo") + rule("sys/policies/acl/team", "update")
+        for entity in "", "e1":
+            result = self.answer(text, me={"entity_id": entity})
+            self.assertEqual("no_parent=true" in str(result["steps"]), bool(entity))
+
+    def test_words_for_secrets(self):
+        lists = {"kv/metadata/": ["a"], "old/": ["a"]}
+        for path, more, wanted in (
+            ("old/a", "patch", []),
+            ("kv/data/a", "patch", ["change"]),
+        ):
+            text = rule(path, more) + rule("kv/metadata/*", "list") + rule("old/", "list") + SEE
+            server = Fake({"mine": text}, ["mine"], lists=lists)
+            server.mounts = {
+                "kv/": {"type": "kv", "options": {"version": "2"}}, "old/": {"type": "kv", "options": {}},
+                "plugin/": {"type": "x", "running_plugin_version": "v1+builtin.vault"},
+            }  # fmt: skip
+            report = kelvost.examine(server)
+            engine = next(one for one in report["secrets"] if path.startswith(one["path"]))
+            self.assertEqual(engine["keys"][0]["can"], wanted)
+
+
 class Network(unittest.TestCase):
     """The requests themselves, with a small server on this computer."""
 
