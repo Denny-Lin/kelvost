@@ -83,6 +83,8 @@ It was tried on Vault 1.20.4 and 2.2.2, and on OpenBao 2.4.4, 2.7.1 and 2.7.4.
   for `not certain`, but does not look these groups up.
 - It lists the secrets of the given token only, not those of other tokens that it can get.
 - It does not mention the right to read the custom metadata of a secret.
+- It does not follow what new recovery keys lead to. OpenBao gives them to anybody who may write to
+  `sys/rotate/recovery/init`, if the server was set up without any. The answer is then `not certain`.
 - It does not look into the cubbyhole of the token.
 - It does not look into namespaces, and was never tried with Vault Enterprise.
 - It does not open secrets. A secret may hold a stronger token or password.

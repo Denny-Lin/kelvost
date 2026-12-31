@@ -304,6 +304,10 @@ def hidden_role(lab):
     lab.good("GET", "auth/approle/role/ci")
 
 
+def harmless_role(lab):
+    lab.good("POST", "auth/token/roles/orders-only", {"allowed_policies": ["orders"], "orphan": True})
+
+
 def comma_role(lab):
     """An AppRole with a comma at the end of its policies, which older servers keep as an empty name."""
     lab.good("POST", "auth/approle/role/comma", {
@@ -816,7 +820,14 @@ ALL = [
          text=rule("auth/userpass/users/ali*", "read", "update") + SEE + SEE_MFA),
     Case("comma-role", "it may log in with an AppRole that has a comma at the end of its policies",
          text=rule("auth/approle/role/comma", "read") + rule("auth/approle/role/comma/role-id", "read")
-         + SEE + SEE_MFA, setup=comma_role, want="yes", blind="same"),
+         + SEE + SEE_MFA, setup=comma_role, want="not certain", blind="same"),
+    Case("named-policies", "it may create tokens with sudo, but only with the policies that a limit names",
+         text=rule("auth/token/create", "update", "sudo", more='allowed_parameters = { "policies" = ["orders"] }')
+         + SEE + SEE_MFA, want="not certain", blind="same"),
+    Case("harmless-role", "it may create tokens, and use a token role that gives nothing of use",
+         text=rule("auth/token/create", "update") + rule("auth/token/create/orders-only", "update")
+         + rule("auth/token/roles/*", "read") + rule("auth/token/roles", "list") + SEE + SEE_MFA,
+         setup=harmless_role, blind="same"),
     Case("approle-opened", "it may change an AppRole, but not get a secret ID", want="not certain",
          text=rule("auth/approle/role/platform/*", "read", "update") + rule("auth/approle/role/platform", "read")
          + rule("auth/approle/role/platform/secret-id", "deny")

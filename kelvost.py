@@ -1127,6 +1127,24 @@ class Search:
             conditions += answer
         return needs, conditions
 
+    def only_values(self, holder, path, key):
+        """The names that a rule lets through for a parameter, None if they cannot all be told."""
+        if isinstance(holder, Several):
+            able = [one for one in holder.members if self.may(one, "sudo", path) is not False]
+            each = [self.only_values(one, path, key) for one in able]
+            return None if None in each else set().union(*each)
+        rule, _ = holder.rights.find(path)
+        values = rule and rule.allowed and rule.allowed.get(key)
+        if not values or "*" in rule.allowed:
+            return None
+        names = set()
+        for value in values:
+            for name in value if isinstance(value, list) else [value]:
+                if not isinstance(name, str) or "*" in name:
+                    return None
+                names.update(part.strip().lower() for part in name.split(","))
+        return names
+
     def respelled(self, holder, cap, path):
         """The same policy, user or role in upper case letters, so that another rule counts.
 
@@ -1404,12 +1422,14 @@ class Search:
             base = "clean" if found or orphan or not holder.entity else "entity"
             alone = bool(found)
             found = found or self.can(holder, ("update", path, data), sudo)
-            choice = Choice()
+            only = self.only_values(holder, path, "policies") if found else None
+            choice = Choice(allowed=only)
             if not found:
                 # Without sudo, only policies that the token has itself, but not all of them.
                 found = self.can(holder, ("update", path, data))
                 choice = Choice(allowed=set(holder.direct), subset=True)
-                if found and self.forbidden(holder) and not holder.direct:
+                # Several tokens have nothing to pass on together. Each of them was tried alone.
+                if found and self.forbidden(holder) and not holder.direct and not isinstance(holder, Several):
                     self.doubt("it can create tokens with fewer policies, but not see its own")
                 if not self.forbidden(holder):
                     continue
@@ -1428,7 +1448,7 @@ class Search:
                 avoid = without_default("request", self.can(holder, ("update", path, more), *sure))
                 default = not choice.subset or "default" in holder.direct
                 yield Way(choice, make, base, True, default, avoid)
-                if not choice.subset:
+                if not choice.subset and only is None:
                     break
         folder = "auth/token/roles"
         listed = self.listed(folder)
@@ -1521,7 +1541,8 @@ class Search:
             elif not self.forbidden(holder):
                 continue
             elif not holder.direct:
-                self.doubt("it can create tokens with fewer policies, but not see its own")
+                if not isinstance(holder, Several):
+                    self.doubt("it can create tokens with fewer policies, but not see its own")
                 continue
             else:
                 allowed = sorted(holder.direct)
@@ -2344,6 +2365,10 @@ class Search:
         server = self.server
         known = {**{f"auth/{mount}": kind for mount, kind in server.logins.items()}}
         fine = list(HARMLESS)
+        if self.me.get("no_recovery_keys"):
+            # OpenBao then gives new recovery keys to anybody who may start this, and these make a root token.
+            fine.remove("sys/rotate*")
+            fine += ["sys/rotate/config*", "sys/rotate/keyring*", "sys/rotate/root*"]
         fine += [path + "*" for path, kind in known.items() if kind in ("userpass", "approle")]
         childless = any(not holder.creates for holder in self.holders)
         for holder in self.holders:
@@ -2380,6 +2405,8 @@ class Search:
                         )
                     continue
                 if not any(meet(tokens(pattern), tokens(top), "x") for top in SENSITIVE):
+                    continue
+                if pattern == "sys/rotate":  # the key of the storage, which nobody gets to see
                     continue
                 if not any(covers(path, pattern) for path in fine) or self.odd(pattern, rule, known):
                     self.doubt(f"it can write to {pattern}, which kelvost does not follow")
@@ -2837,6 +2864,7 @@ def examine(server, spend=False):
         "identity_policies": known.get("identity_policies") or [],
         "names": {"identity.entity.id": entity} if entity else {},
         "blind": "it cannot see all of its own rights",
+        "no_recovery_keys": bool(seal.get("recovery_seal")) and not seal.get("n"),
     }
     server.sure_lists = product == "Vault"
     search = Search(server, facts)

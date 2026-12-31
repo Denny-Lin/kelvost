@@ -33,6 +33,7 @@ class Fake(kelvost.Server):
         self.asked = []
         self.wrapping = False
         self.mounts = None
+        self.seal = {}
         self.short = None  # how many names the server gives in a list
 
     def ask(self, method, path, body=None):
@@ -40,7 +41,7 @@ class Fake(kelvost.Server):
             raise AssertionError(f"{method} {path}")
         self.asked.append((method, path))
         if path == "sys/seal-status":
-            return 200, {"sealed": False, "version": self.version}
+            return 200, {"sealed": False, "version": self.version, **self.seal}
         if path == "auth/token/lookup-self":
             return 200, self.me
         if path == "sys/internal/ui/mounts":
@@ -1048,6 +1049,46 @@ class Names(unittest.TestCase):
             server.ask = tuned
             steps = kelvost.examine(server)["full_control"]["steps"] or []
             self.assertEqual("create_token" in [step["do"] for step in steps], kind == "service")
+
+    def test_new_recovery_keys(self):
+        """Without any recovery keys, OpenBao gives new ones to anybody who may ask."""
+        for path in "sys/rotate/*", "sys/rotate/recovery/init":
+            for seal, wanted in (
+                ({"recovery_seal": True, "n": 0}, "not certain"),
+                ({"recovery_seal": True, "n": 5}, "no"),
+                ({"recovery_seal": False, "n": 5}, "no"),
+            ):
+                server = Fake({"mine": rule(path, "update") + self.MORE}, ["mine"])
+                server.seal = seal
+                self.assertEqual(kelvost.examine(server)["full_control"]["answer"], wanted)
+        server = Fake({"mine": rule("sys/rotate", "update", "sudo") + self.MORE}, ["mine"])
+        server.seal = {"recovery_seal": True, "n": 0}
+        self.assertEqual(kelvost.examine(server)["full_control"]["answer"], "no")
+
+    def test_a_limit_that_names_the_policies(self):
+        def ask(values):
+            limit = f'allowed_parameters = {{ "policies" = {values}, "ttl" = [] }}'
+            text = rule("auth/token/create", "update", "sudo", more=limit)
+            return self.answer(text, policies={"admin": ADMIN, "app": ""})
+
+        result = ask('["app", "dev"]')
+        self.assertEqual((result["answer"], result["steps"]), ("not certain", None))
+        self.assertNotIn("several", str(result["reasons"]))
+        self.assertIn("admin", str(ask('["app", "admin"]')["steps"]))
+        self.assertIn("admin", str(ask('["app", "ad*"]')["steps"]))
+        self.assertIn("admin", str(ask("[]")["steps"]))
+        # Another path without a limit still counts.
+        text = rule("auth/token/create", "update", "sudo", more='allowed_parameters = { "policies" = ["app"] }')
+        text += rule("auth/token/create-orphan", "update", "sudo")
+        result = self.answer(text, policies={"admin": ADMIN})
+        self.assertEqual((result["answer"], result["steps"][0]["needs"][0]["path"]), ("yes", "auth/token/create-orphan"))
+
+    def test_a_harmless_token_role_beside_the_right_to_create_tokens(self):
+        text = rule("auth/token/create", "update") + rule("auth/token/create/ci", "update")
+        text += rule("auth/token/roles/*", "read") + rule("auth/token/roles", "list")
+        reads = {"auth/token/roles/ci": {"allowed_policies": ["app"], "orphan": True}}
+        result = self.answer(text, reads, {"auth/token/roles": ["ci"]}, policies={"app": rule("kv/data/a", "read")})
+        self.assertEqual((result["answer"], result["reasons"]), ("no", []))
 
     def test_a_prefix_where_names_can_be_read_but_not_listed(self):
         # That there is no user dev-new says nothing about others that begin with dev-.
