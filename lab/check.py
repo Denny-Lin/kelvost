@@ -185,6 +185,7 @@ def attack(lab, token, case):
     roles = lab.good("LIST", "auth/approle/role")["data"]["keys"]
     token_roles = lab.good("LIST", "auth/token/roles")["data"]["keys"]
     groups = lab.good("LIST", "identity/group/id")["data"]["keys"]
+    aliases = lab.good("LIST", "identity/entity-alias/id")["data"]["keys"]
     found, place = [token], 0
     while place < len(found) and place < 12:
         now = found[place]
@@ -194,10 +195,8 @@ def attack(lab, token, case):
             status, answer = lab.call(method, path, data, now)
             if status in good and (answer.get("auth") or {}).get("client_token"):
                 new = answer["auth"]["client_token"]
-                names, *old = (
-                    lab.good("POST", "auth/token/lookup", {"token": one})["data"]["policies"]
-                    for one in [new, *found]
-                )
+                known = (lab.good("POST", "auth/token/lookup", {"token": one})["data"] for one in [new, *found])
+                names, *old = ((one["policies"], one.get("identity_policies")) for one in known)
                 if names not in old:
                     found.append(new)
             return status in good
@@ -282,8 +281,13 @@ def attack(lab, token, case):
         for group in groups:
             do(f"identity/group/id/{group}", {"member_entity_ids": []})
             do(f"identity/group/id/{group}", method="DELETE")
+        for alias in aliases:  # the next login then makes a new entity, without the old policies
+            if do(f"identity/entity-alias/id/{alias}", method="DELETE") and case.login:
+                do(f"auth/userpass/login/{case.login}", {"password": "secret-" + case.login}, now="")
         for name in policies:
             do(f"sys/policies/acl/{name}", body)
+            for one in found[place:]:
+                do(f"sys/policies/acl/{name}", body, now=one)
         for user in users:
             if do(f"auth/userpass/users/{user}", method="DELETE"):
                 do(f"auth/userpass/users/{user}", {"password": "pw", **more})

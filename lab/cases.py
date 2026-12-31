@@ -321,6 +321,14 @@ def starred_role(lab):
     lab.good("POST", "auth/token/roles/starred", {"disallowed_policies": ["platform-*"], "orphan": True})
 
 
+def tied_entity(lab):
+    lab.good("PUT", "sys/policies/acl/limits", {
+        "policy": rule("sys/policies/acl/*", "deny") + rule("sys/policies/acl/tied-by-alias", "read")
+        + rule("sys/policies/acl/limits", "read") + rule("sys/policies/acl/default", "read"),
+    })  # fmt: skip
+    lab.good("POST", "identity/entity/name/carol", {"policies": ["limits"]})
+
+
 def comma_role(lab):
     """An AppRole with a comma at the end of its policies, which older servers keep as an empty name."""
     lab.good("POST", "auth/approle/role/comma", {
@@ -855,6 +863,10 @@ ALL = [
     Case("new-user-slash", "it may write a user, by a rule with a slash at the end",
          text=rule("auth/userpass/users/new/", "create", "update") + rule("auth/userpass/users", "list")
          + SEE + SEE_MFA, blind="same"),
+    Case("tied-by-alias", "it may delete the alias that ties it to an entity, whose policy stops it",
+         text=rule("sys/policies/acl/*", "create", "read", "update")
+         + rule("identity/entity-alias/id/*", "delete"),
+         login="carol", setup=tied_entity, want="not certain", blind="same", taken=True),
     Case("approle-opened", "it may change an AppRole, but not get a secret ID", want="not certain",
          text=rule("auth/approle/role/platform/*", "read", "update") + rule("auth/approle/role/platform", "read")
          + rule("auth/approle/role/platform/secret-id", "deny")

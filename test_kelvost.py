@@ -982,6 +982,17 @@ class Names(unittest.TestCase):
             self.assertEqual(result["answer"], "not certain", path)
             self.assertIn("anew", str(result))
 
+    def test_delete_what_ties_it_to_a_policy(self):
+        for name in "group", "entity", "group-alias", "entity-alias", "alias", "persona":
+            for limits, wanted in (rule("sys/policies/acl/*", "deny"), "not certain"), ("", "no"):
+                text = rule("sys/policies/acl/mine", "read") + rule(f"identity/{name}/id/*", "delete")
+                text += rule("sys/policies/acl/limits", "read")
+                result = self.answer(
+                    text, policies={"limits": limits}, own=("mine", "limits"),
+                    me={"policies": ["mine"], "identity_policies": ["limits"], "entity_id": "e1"},
+                )  # fmt: skip
+                self.assertEqual(result["answer"], wanted, name)
+
     def test_a_role_that_allows_and_forbids_default(self):
         text = rule("auth/token/create/ops", "update", more='denied_parameters = {"policies" = []}')
         text += rule("auth/token/roles/ops", "read")

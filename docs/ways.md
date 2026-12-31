@@ -82,7 +82,8 @@ It was tried on Vault 1.20.4 and 2.2.2, and on OpenBao 2.4.4, 2.7.1 and 2.7.4.
 - A user or role that it can log in as may get more rights from its groups. It names this as a reason
   for `not certain`, but does not look these groups up.
 - It lists the secrets of the given token only, not those of other tokens that it can get.
-- It does not mention the right to read the custom metadata of a secret.
+- It does not mention the right to read the custom metadata of a secret, or the secret of an OIDC client
+  below `identity/oidc/client`.
 - It does not follow what new recovery keys lead to. OpenBao gives them to anybody who may write to
   `sys/rotate/recovery/init`, if the server was set up without any. The answer is then `not certain`.
 - It does not look into the cubbyhole of the token.

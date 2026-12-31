@@ -2408,9 +2408,15 @@ class Search:
                     self.doubt(f"it can get a signed token with {pattern}, which a login method may accept")
                 if "delete" in rule.caps and self.forbidden(holder) and any(
                     meet(tokens(pattern), tokens(top), "x")
-                    for top in ("identity/group/*", "identity/entity/*")
-                ):
-                    self.doubt(f"it can delete at {pattern}, and with it a group that forbids something")
+                    for top in (
+                        "identity/group/*", "identity/entity/*",
+                        # Without its alias, a login no longer leads to an entity or a group.
+                        "identity/group-alias/*", "identity/entity-alias/*", "identity/alias/*", "identity/persona/*",
+                    )
+                ):  # fmt: skip
+                    self.doubt(
+                        f"it can delete at {pattern}, and with it an entity or group that forbids something"
+                    )
                 if not rule.caps & set(WRITES):
                     continue
                 if pattern.startswith("auth/") and not any(
