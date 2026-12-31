@@ -1,8 +1,6 @@
-# kelvost
+![kelvost. A line from initial access to a token, where many thin paths fan out. One of them, in red, leads on to privilege escalation and lateral movement.](https://raw.githubusercontent.com/Denny-Lin/kelvost/main/docs/path.png)
 
 **Find privilege escalation paths from one HashiCorp Vault or OpenBao token.**
-
-![A line from initial access to a token, where many thin paths fan out. One of them, in red, leads on to privilege escalation and lateral movement.](https://raw.githubusercontent.com/Denny-Lin/kelvost/main/docs/path.png)
 
 You have a foothold and found a token, for example in a CI job, a container or a config file. Vault
 shows which rules a token has, but not what they add up to. `kelvost` works out:
