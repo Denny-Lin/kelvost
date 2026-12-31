@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "kelvost"
 version = "0.1.0"
-description = "Show how far one HashiCorp Vault or OpenBao token can reach: full control and secrets"
+description = "Find privilege escalation paths from one HashiCorp Vault or OpenBao token"
 readme = "README.md"
 requires-python = ">=3.9"
 license = "GPL-3.0-or-later"

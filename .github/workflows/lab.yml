@@ -18,7 +18,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
+        part: [1, 2] # two machines share the cases of each server
+        server:
           # Checksums of the published archives. Vault stays at a version from before 5 December
           # 2026, see HashiCorp's notice HCSEC-2026-64.
           - name: vault-2.2.2
@@ -36,7 +37,7 @@ jobs:
           - name: openbao-2.4.4
             url: https://github.com/openbao/openbao/releases/download/v2.4.4/bao_2.4.4_Linux_x86_64.tar.gz
             sum: a02f6e3e710616ae2687592a65bcbd72989500686d505bbd35ec5402b2847923
-    name: ${{ matrix.name }}
+    name: ${{ matrix.server.name }}-${{ matrix.part }}
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     # A wrong answer only shows in the log, marked with "WRONG", and sends no mail.
@@ -47,10 +48,10 @@ jobs:
           persist-credentials: false
       - name: Get the server
         run: |
-          curl -sSfL -o archive "${{ matrix.url }}"
-          echo "${{ matrix.sum }}  archive" | sha256sum -c
+          curl -sSfL -o archive "${{ matrix.server.url }}"
+          echo "${{ matrix.server.sum }}  archive" | sha256sum -c
           mkdir bin
-          case "${{ matrix.url }}" in *.zip) unzip -q archive -d bin ;; *) tar -xzf archive -C bin ;; esac
+          case "${{ matrix.server.url }}" in *.zip) unzip -q archive -d bin ;; *) tar -xzf archive -C bin ;; esac
           mv bin/vault bin/server 2>/dev/null || mv bin/bao bin/server
           bin/server version
       - name: Start a database
@@ -59,6 +60,7 @@ jobs:
           sudo -u postgres psql -qc "CREATE ROLE vaultadmin SUPERUSER LOGIN PASSWORD 'labpassword'"
       - name: Try everything
         env:
+          PART: ${{ matrix.part }}
           MESSAGE: ${{ github.event.head_commit.message }}
         run: |
           # After "Only " in the message of a commit come the names of the cases to try.

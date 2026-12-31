@@ -18,7 +18,7 @@ It is never an option, because other users of the computer could then see it.
 |---|---|
 | `--ca-cert FILE` | trusts the certificates in this file |
 | `-k` | accepts any certificate. Then anybody in between can read the token, so use it only in a test network |
-| `--spend-uses` | goes on with a token that can be used only a few more times, or that may not look itself up, so that nothing tells if it has a limit. Each request costs one use, and the server revokes the token after the last one |
+| `--spend-uses` | goes on with a token that can be used only a few more times, or that may not look itself up, so that nothing tells if it has a limit. Almost every request costs one use, and the server revokes the token after the last one |
 | `--json` | prints the result as JSON |
 
 ## Read the answer
@@ -37,8 +37,8 @@ before; then it says with which.
 engines these are the names of the secrets, never their values. If the token may not list
 everything, or if a rule allows more than the names tell, the rules stand there too.
 
-The program ends with 0 if it could give an answer, whatever the answer is, with 1 if not, and with 2
-if the command is wrong.
+The program ends with 0 if it could give an answer, whatever the answer is, with 1 if not (also if the
+address cannot be used), and with 2 if the options are wrong.
 
 ## JSON
 
@@ -47,9 +47,12 @@ if the command is wrong.
 | Field | Content |
 |---|---|
 | `full_control.answer` | `yes`, `not certain` or `no` |
-| `full_control.steps` | the steps, or `null`. Each has `text`, `needs`, `conditions` and `by`, the number of the step whose token does it, with 0 for the given token |
+| `full_control.root` | whether it is a root token. Then the list of steps is empty |
+| `full_control.steps` | the steps, or `null` if it found none. Each has `text`, `needs`, `conditions` and `by`, the number of the step whose token does it, with 0 for the given token |
 | `full_control.reasons` | why it is not certain, if there are no steps |
 | `secrets` | the engines, with `keys` or `uses`, and the `rules` of the token there |
 | `sees_all_rules` | whether the token can see all of its own rules |
+| `stopped_early` | whether it stopped because there was too much to read or the token ran out of uses, so that the result is not complete |
+| `errors`, `notes` | paths that the server answered with an error, and policies that `kelvost` does not understand |
 | `lists_may_be_short` | whether the server may have left names out, see [ways.md](ways.md#what-it-does-not-tell-you) |
 | `requests` | how many requests were sent |

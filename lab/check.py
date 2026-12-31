@@ -119,7 +119,8 @@ def execute(lab, steps, token, case):
             do(f"{mount}role/{step['role']}", data)
             result = token_of(do(mount + "login", {"role_id": "taken"}))
         elif kind in ("use_approle", "take_approle"):
-            role = f"{mount}role/{step['role']}"
+            # The name as the step spells it, which may be in upper case.
+            role = "/".join(path.split("/")[: mount.count("/") + 2])
             if kind == "take_approle":
                 do(role + "/policies", {step["parameter"]: [policy]})
             data = {}
@@ -456,9 +457,10 @@ def try_case(binary, base, number, case, facts):
             except RuntimeError as error:
                 works, reason = False, error
             out(f"carried out: {'works' if works else reason}")
-            if case.works is not True:  # it has to fail in the way that belongs to the case
-                if works or not re.search(case.works, str(reason)):
-                    bad(f"expected {case.works}, but {'it works' if works else reason}")
+            expected = case.way_works(facts)
+            if expected is not True:  # it has to fail in the way that belongs to the case
+                if works or not re.search(expected, str(reason)):
+                    bad(f"expected {expected}, but {'it works' if works else reason}")
             elif not works:
                 bad(f"the way {'works' if works else 'does not work'}, {reason}")
         else:
@@ -549,7 +551,7 @@ def main():
     print(json.dumps(seal), facts)
     cases.fill(base)
     wrong = 0
-    if not wanted:
+    if not wanted and os.environ.get("PART") != "2":
         wrong += compare_rules(base, seal["version"])
         for place in range(3):
             base.good("DELETE", f"sys/policies/acl/r{place}")
@@ -559,6 +561,10 @@ def main():
         sys.exit(f"there are no cases {unknown}")
     chosen = [one for name in wanted for one in cases.ALL if one.name == name] or cases.ALL
     chosen = [case for case in chosen if bao or not case.bao]
+    # Two machines share the work: the first one takes every other case.
+    part = int(os.environ.get("PART", 0))
+    if part and not wanted:
+        chosen = chosen[part - 1 :: 2]
     if wanted:
         print("only some cases, and no comparison of the rights")
     with concurrent.futures.ThreadPoolExecutor(4) as pool:

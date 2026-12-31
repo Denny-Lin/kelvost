@@ -1,15 +1,11 @@
 # kelvost
 
-**Show how far one HashiCorp Vault or OpenBao token can reach.**
+**Find privilege escalation paths from one HashiCorp Vault or OpenBao token.**
 
-You got a foothold and found a token, for example in a CI job, a container or a config file. What now?
+![Initial access, find a token, enumeration with kelvost, privilege escalation, lateral movement](https://raw.githubusercontent.com/Denny-Lin/kelvost/main/docs/where-it-fits.png)
 
-```
-initial access → find a token → [ kelvost: how far does it reach? ] → privilege escalation → secrets → lateral movement
-```
-
-`kelvost` belongs to the step after you got the token: enumeration, and finding the way to escalate.
-Vault shows which rules a token has, but not what they add up to. `kelvost` works out:
+You have a foothold and found a token, for example in a CI job, a container or a config file. Vault
+shows which rules a token has, but not what they add up to. `kelvost` works out:
 
 - whether the token can get full control of the server, by which steps and with which rights
 - which secrets and secret engines it can reach
@@ -25,12 +21,13 @@ radius of a leaked token.
 
 - Follows several steps, such as resetting the password of a user who may write policies
 - Keeps "no" apart from "not certain": if it could not see something, it says so
-- Only reads: it creates no credentials and never asks for the value of a secret
+- Only sends requests that read: it creates no credentials and never asks for the value of a secret
 - Tried on real Vault and OpenBao servers: a test carries out the steps that it reports, and tries to
   break in where it says "no"
 - One Python file without dependencies, and JSON output
 
-The audit log of the server records its requests like all others.
+If the server has an audit log, the requests appear there. Read
+[what it sends](https://github.com/Denny-Lin/kelvost/blob/main/docs/ways.md#what-it-sends) before you run it.
 
 ## Example
 

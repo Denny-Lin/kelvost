@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (C) 2027 Hungyu Lin
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Show how far one HashiCorp Vault or OpenBao token can reach.
+"""Find privilege escalation paths from one HashiCorp Vault or OpenBao token.
 
 It takes a token that you already have and answers two questions: can this token get full
 control of the server, and which secrets can it reach. It only reads. It changes nothing on
@@ -94,6 +94,7 @@ class Server:
         self.failed = {}  # paths that the server answered with an error
         self.sure_lists = False  # whether the server never shortens a list without saying so
         # Whether it changes names to lower case before it checks the rules, also those of AppRoles.
+        self.renames = False  # whether it changes parameters to their new names before that
         self.lowers = self.lowers_roles = False
         self.patches = False  # whether a policy can be changed with "patch"
         self.cut = False  # it stopped asking because of a limit of its own
@@ -533,6 +534,7 @@ def fits(value, wanted):
     return value in wanted
 
 
+TWINS = {"policies": "token_policies", "token_policies": "policies"}  # two names of a parameter
 ANY = object()  # a value that the user of the token can choose freely
 
 
@@ -901,6 +903,10 @@ class Search:
             refused = rule.extra or (rule.wrap and "a wrapped answer is enough")
         else:
             refused = rule.refuses(data or {})
+            if self.server.renames and path.startswith("auth/") and {*TWINS} & {*(data or ())}:
+                other = {TWINS.get(key, key): value for key, value in data.items()}
+                if refused is False and rule.refuses(other):
+                    refused = "a limit on one of policies and token_policies does not count for the other"
         if refused is True:
             self.limited[path] = True
             return False
@@ -2233,6 +2239,7 @@ def examine(server, spend=False):
     if product == "Vault":
         server.lowers = server.lowers_roles = release >= [2, 1, 2]
     else:
+        server.renames = release >= [2, 7, 4]
         server.lowers = release >= [2, 6, 3]
         server.lowers_roles = release >= [2, 7, 2] or [2, 6, 5] <= release < [2, 7]
         server.patches = release >= [2, 6]
@@ -2432,7 +2439,7 @@ def show(report):
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="kelvost",
-        description="Show how far one HashiCorp Vault or OpenBao token can reach. It only reads. "
+        description="Find privilege escalation paths from one HashiCorp Vault or OpenBao token. It only reads. "
         "Use it only on systems that you own or are allowed to test.",
     )
     parser.add_argument("address", help="for example https://vault.example.com:8200")

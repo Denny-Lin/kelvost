@@ -9,21 +9,21 @@ policy. From the given token, `kelvost` follows these ways, also several in a ro
 |---|---|
 | change a policy that the token has | `update` on `sys/policies/acl/NAME` or `sys/policy/NAME`, on OpenBao from 2.6 on also `patch` |
 | create a token with any policy | `update` and `sudo` on `auth/token/create` or `auth/token/create-orphan` |
-| create a token without a policy that forbids something | `update` on `auth/token/create` or `auth/token/create-orphan` |
+| create a token without a policy that takes rights away | `update` on `auth/token/create` or `auth/token/create-orphan` |
 | create a token from a token role | `update` on `auth/token/create/ROLE`, and a role that allows the policy or that it may write |
 | add a policy to its own entity, or to a group that it joins | `update` on `identity/entity` or `identity/group` |
 | write a user, or set a new password for one, and log in | `create` or `update` below `auth/userpass/users` |
 | write an AppRole, or fetch the login of one, and log in | `create`, `update` or `read` below `auth/approle/role` |
 
-The rights are worked out like the server does it: which rule counts if several fit, and the limits
-on parameters. A policy with new content does not lift the rules of the other policies of a token: it
-has to name their paths again, and what they forbid stays forbidden. `kelvost` counts this as full
-control only if the token can then create another one without them.
+The rights are worked out like the server does it: which rule counts if several fit, and the limits on
+parameters. A policy with new content does not lift the rules of the other policies of a token: it has
+to name their paths again, and what they forbid stays forbidden. `kelvost` counts this as full control
+only if the token can then create another one without them. Otherwise the answer is `not certain`.
 
-Policies, users and AppRoles always have names in lower case. Vault before 2.2 (without the fixes 2.0.4
-and 2.1.2) and OpenBao before 2.6.3 compare a name with the rules before they change it to lower case.
-There, a name in upper case can escape from a rule that forbids it. `kelvost` tries this and names it as
-a condition.
+Policies, users and AppRoles always have names in lower case. Vault before 2.1.2 and OpenBao before
+2.6.3 (for AppRoles before 2.6.5, and 2.7.0 and 2.7.1) compare a name with the rules before they change
+it to lower case. There, a name in upper case can escape from a rule that forbids it. `kelvost` tries
+this and names it as a condition.
 
 `create` on a policy is not enough, because the server never asks for it there.
 
@@ -47,14 +47,21 @@ that would create them.
 
 Be aware of this:
 
-- The audit log of the server records every request. `kelvost` does not hide.
-- Each request costs a use of a token with limited uses. `kelvost` stops with such a token unless
+- If the server has an audit log, it records all requests except the first one, for the version.
+  `kelvost` does not hide.
+- A run can send many requests, about one for each policy, user, role and folder that the token can see.
+  It stops after 2000 lists, 2000 reads and 5000 names of secrets, and says so.
+- Almost every request costs a use of a token with limited uses. `kelvost` stops with such a token unless
   you add `--spend-uses`, but it takes one use to find out. A token with a single use is gone then.
 - For a normal token, the server notes in the audit log that it is no wrapping token.
 - The first time that anybody reads a new AppRole, the server itself adds a missing internal field to
-  its entry. It does the same when the role is used. This can happen when `kelvost` reads the role.
+  its entry. It does the same when the role is used. This can happen when `kelvost` reads the role, and
+  also with an SSH role that an old version of the server wrote.
+- If the server counts its clients, the token counts as one.
 
 ## What it does not tell you
+
+It was tried on Vault 1.20.4 and 2.2.2, and on OpenBao 2.4.4, 2.7.1 and 2.7.4.
 
 - **OpenBao, and Vault before 1.21, do not show a token those of its rules that contain a `+`.** The
   answer is then never `no`, unless the token may read all of its own policies.
@@ -70,3 +77,11 @@ Be aware of this:
 - It does not open secrets. A secret may hold a stronger token or password.
 - It knows no security holes of the server.
 - It does not tell what the token can do with the systems behind a secret engine.
+
+## Being considered
+
+Nothing here is promised, and there are no dates:
+
+- check all users and roles of a server at once, not only one token
+- follow logins with LDAP and Kubernetes
+- look into namespaces

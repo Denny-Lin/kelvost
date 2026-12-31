@@ -157,13 +157,21 @@ class Case:
         self.indirect, self.old_word = indirect, old_word
         self.bao = bao  # only for OpenBao
 
+    def renames(self, facts):
+        return facts["bao"] and facts["version"] >= (2, 7, 4)
+
+    def way_works(self, facts):
+        """True, or how the way has to fail."""
+        if self.wanted == "renames" and self.renames(facts):
+            return "POST auth/userpass/users/new: 403"
+        return self.works
+
     def want(self, facts):
         if self.wanted == "upper":  # newer servers compare the rules with the name in lower case
             new = facts["version"] >= ((2, 6, 3) if facts["bao"] else (2, 1, 2))
             return "no" if new and facts["plus"] else "not certain"
-        if self.wanted == "upper-role":
-            new = facts["version"] >= ((2, 7, 2) if facts["bao"] else (2, 1, 2))
-            return "no" if new and facts["plus"] else "not certain"
+        if self.wanted == "renames":  # newer versions change parameters to their new names
+            return "not certain" if self.renames(facts) else "yes"
         if self.wanted == "patch":
             return "yes" if facts["bao"] and facts["version"] >= (2, 6) else "no"
         if self.wanted == "yes" and "root" in self.policies:
@@ -498,14 +506,16 @@ ALL = [
     Case("old-parameter", "it may write users, but not with the parameter token_policies",
          text=rule("auth/userpass/users/*", "create", "update",
                    more='denied_parameters = { "token_policies" = [] }')
-         + rule("auth/userpass/users", "list") + SEE + SEE_MFA, want="yes", blind="same"),
+         + rule("auth/userpass/users", "list") + SEE + SEE_MFA, want="renames", blind="same"),
     # AppRole
     Case("hidden-role", "it may read the role ID of an AppRole that takes nothing else",
          text=rule("auth/approle/role", "list") + rule("auth/approle/role/ci/role-id", "read") + SEE,
          setup=hidden_role, want="not certain", blind="same", taken=True),
-    Case("upper-role", "all AppRoles but that of the platform team",
-         text=rule("auth/approle/role/+/*", "read", "update") + rule("auth/approle/role/platform", "deny")
-         + rule("auth/approle/role/platform/*", "deny"), want="upper-role"),
+    Case("upper-role", "it may log in with all AppRoles but that of the platform team",
+         text=rule("auth/approle/role", "list") + rule("auth/approle/role/+", "read")
+         + rule("auth/approle/role/+/role-id", "read") + rule("auth/approle/role/+/secret-id", "update")
+         + rule("auth/approle/role/platform/role-id", "deny")
+         + rule("auth/approle/role/platform/secret-id", "deny") + SEE, want="not certain", blind="same"),
     Case("platform-role", "it may log in with the AppRole of the platform team",
          text=rule("auth/approle/role/platform/role-id", "read")
          + rule("auth/approle/role/platform/secret-id", "create", "update")
