@@ -1072,6 +1072,10 @@ class Search:
         """
         if self.server.compares_lower(path):
             return
+        # userpass saves these under the name as it was sent, and the login does not find that.
+        users = [f"auth/{mount}users/" for mount, kind in self.server.logins.items() if kind == "userpass"]
+        if path.startswith(tuple(users)) and path.endswith(("/password", "/policies")):
+            return
         parts = path.split("/")
         for start in self.server.lower_folders():
             if not path.startswith(start):

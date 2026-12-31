@@ -729,7 +729,7 @@ ALL = [
          setup=batch_if_not_asked, want="yes", blind="same"),
     Case("quick-role-only", "the same, but it may not ask for a normal token", setup=batch_if_not_asked,
          text=rule("auth/token/create/quick", "update", more='allowed_parameters = { "policies" = [] }')
-         + rule("auth/token/roles/quick", "read") + SEE, blind="same"),
+         + rule("auth/token/roles/quick", "read") + SEE, want="not certain", blind="same"),
     Case("patch-missing", "it may patch a policy that is not there", bao=True, blind="same",
          text=rule("sys/policies/acl/team-payments-gone", "read", "patch")
          + rule("auth/token/create/team", "update") + rule("auth/token/roles/team", "read") + SEE),
@@ -744,7 +744,9 @@ ALL = [
     Case("approles-unlisted", "it may change AppRoles, but not list them", want="not certain", taken=True,
          text=rule("auth/approle/role/+", "read", "update") + SEE, blind="same"),
     Case("batch-logins", "a login method for batch tokens, and default forbids something",
-         text=rule("auth/userpass/users/+", "create", "read") + rule("auth/userpass/users", "list")
+         text=rule("auth/userpass/users/+", "create", "read",
+                   more='allowed_parameters = { "password" = [], "token_policies" = [] }')
+         + rule("auth/userpass/users", "list")
          + rule("sys/policies/acl/batch-new", "update", "read") + SEE + SEE_MFA,
          setup=batch_logins, want="not certain", blind="same", works="no full control"),
     Case("needs-a-note", "a secret that can only be read with another parameter",
@@ -752,7 +754,7 @@ ALL = [
          + rule("kv/metadata/*", "list") + SEE, blind="same"),
     Case("upper-reset", "it may reset a password, but only with the name in upper case",
          text=rule("auth/userpass/users/ALICE/password", "update")
-         + rule("auth/userpass/users/alice", "read") + SEE, want="upper", works="auth/userpass/login"),
+         + rule("auth/userpass/users/alice", "read") + SEE, blind="same"),
     # Special tokens
     Case("no-default", "a token that cannot see anything about itself", policies=["orders"],
          no_default_policy=True, want="not certain", options=["--spend-uses"]),

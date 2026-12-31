@@ -823,6 +823,14 @@ class Care(unittest.TestCase):
         ):  # fmt: skip
             self.assertEqual(kelvost.creates({"token_type": kind}, tuned), wanted, (kind, tuned))
 
+    def test_a_password_for_a_name_in_upper_case(self):
+        """Older servers would save it, but not for the user in lower case."""
+        text = rule("auth/userpass/users/ALICE/password", "update") + rule("auth/userpass/users/alice", "read")
+        policies = {"mine": text + SEE, "admin": ADMIN, "default": ""}
+        reads = {"auth/userpass/users/alice": {"token_policies": ["admin"]}}
+        result = kelvost.examine(Fake(policies, ["mine"], reads, version="1.21.0"))["full_control"]
+        self.assertIsNone(result["steps"])
+
     def test_a_read_that_requires_a_parameter(self):
         """The server asks for it in a read, too."""
         text = rule("kv/data/a", "read", more='required_parameters = ["note"]') + rule("kv/metadata/*", "list")
