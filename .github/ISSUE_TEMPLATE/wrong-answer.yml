@@ -47,6 +47,6 @@ body:
     id: kelvost
     attributes:
       label: Version of kelvost
-      description: The output of `git log -1 --format=%h` in the folder that you cloned, or the day of the download
+      description: From `pipx list` or `pip show kelvost`. In a clone, the output of `git log -1 --format=%h`
     validations:
       required: true
