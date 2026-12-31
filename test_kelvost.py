@@ -595,6 +595,26 @@ class OneAfterTheOther(unittest.TestCase):
         self.assertEqual(self.answer(text, rule(path, "deny"), reads)["answer"], "not certain")
 
 
+    def test_a_role_that_a_step_changes(self):
+        """The role gives the last policy only before it gets changed, so that token comes first."""
+        see = SEE + rule("auth/token/roles/*", "read") + rule("auth/token/roles", "list")
+        policies = {
+            "mine": rule("auth/token/create/ci", "update") + see,
+            "a": rule("auth/token/roles/ci", "update") + rule("auth/token/create/ci", "update"),
+            "d": rule("sys/policies/acl/c", "update"), "c": self.KEEP,
+        }  # fmt: skip
+        reads = {"auth/token/roles/ci": {"allowed_policies": ["a", "c"], "orphan": True}}
+        server = Fake(policies, ["mine"], reads, {"auth/token/roles": ["ci"]})
+        found = kelvost.examine(server)["full_control"]
+        self.assertEqual(found["answer"], "yes")
+        does = [(step["do"], step["policy"]) for step in found["steps"]]
+        self.assertEqual(does, [
+            ("use_token_role", "c"), ("use_token_role", "a"), ("write_token_role", "d"),
+            ("write_policy", "c"),
+        ])  # fmt: skip
+        self.assertEqual(found["steps"][-1]["full_control"], 1)
+
+
 class Fifth(unittest.TestCase):
     def test_a_group_above(self):
         path = "identity/group/id/g1"
@@ -656,6 +676,15 @@ class Fifth(unittest.TestCase):
             }  # fmt: skip
             server = Fake(policies, ["mine"], plugin="bao", version="2.7.1")
             self.assertEqual(kelvost.examine(server)["full_control"]["answer"], wanted)
+
+    def test_a_policy_that_it_cannot_see_may_hide_a_right(self):
+        policies = {
+            "b": rule("sys/policies/acl/*", "create", "read") + rule("auth/token/create", "update"),
+            "see": SEE + rule("sys/policies/acl/b", "list"), "a": rule("sys/policies/+/a", "update"),
+        }  # fmt: skip
+        server = Fake(policies, ["b", "see", "a"])
+        server.me.update(policies=["b", "see"], identity_policies=["a"], entity_id="e1")
+        self.assertEqual(kelvost.examine(server)["full_control"]["answer"], "not certain")
 
     def test_it_says_that_other_tokens_may_reach_more(self):
         path = "auth/token/roles/ci"

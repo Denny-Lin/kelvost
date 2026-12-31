@@ -767,6 +767,17 @@ class Step:
         self.conditions = tuple(dict.fromkeys(conditions))
         self.details = details
 
+    def entry(self):
+        """The path of the user or role that it is about, or None."""
+        mount = self.details.get("mount")
+        if "user" in self.details:
+            return f"{mount}users/{self.details['user']}"
+        if "role" in self.details:
+            return f"{mount}role/{self.details['role']}" if mount else (
+                f"auth/token/roles/{self.details['role']}"
+            )
+        return None
+
     def as_dict(self):
         return {
             "do": self.do,
@@ -841,6 +852,11 @@ class Choice:
         self.allowed = allowed  # None if any name will do
         self.globs = tuple(globs)
         self.denied = tuple(denied)
+
+    def key(self):
+        """The same for two choices that take the same names."""
+        some = (one if one is None else frozenset(one) for one in (self.fixed, self.allowed))
+        return *some, self.globs, self.denied, self.subset
 
     def takes(self, name):
         if name in NOT_ASSIGNABLE:
@@ -1092,13 +1108,14 @@ class Search:
                     # What it forbids, it also forbids the given token.
                     rules = self.own.rights.rules.items()
                     result.vague |= {pattern for pattern, rule in rules if rule.denies}
-                    # The same goes for a rule that gives less than another one, if it can come from it.
-                    seen = [self.policy(one, True) for one in self.own.policies]
+                    # The same goes for a rule that gives less than another one. It may come from this
+                    # policy, also if another one has it too.
                     result.vague |= {
                         pattern for pattern, rule in rules
-                        if not {"create", "update"} <= rule.caps
-                        and not pattern.startswith(ABOUT_ITSELF)
-                        and not any(one and pattern in one.rules for one in seen)
+                        if not pattern.startswith(ABOUT_ITSELF) and (
+                            not {"create", "update"} <= rule.caps or rule.allowed or rule.denied
+                            or rule.required or rule.wrap or rule.extra
+                        )
                     }  # fmt: skip
                 else:
                     blind = True
@@ -1175,6 +1192,14 @@ class Search:
                         found[1].append(condition)
                 return found, data, there
         return None
+
+    def adds_default(self, path, there):
+        """Whether a user or role that it writes gives the policy default, too."""
+        info = there is not False and self.look(path)
+        if info and info.get("token_no_default_policy"):
+            self.doubt(f"{path} gives no policy default, but it may change that")
+            return False
+        return True
 
     def plain(self, info):
         """Whether an entry has no setting that limits what it gives."""
@@ -1265,7 +1290,8 @@ class Search:
                 if not avoid:
                     more = {**write[1], "token_no_default_policy": True}
                     avoid = without_default("entry", self.can(holder, (*write[0][0][0], more)))
-                yield Way(Choice(), make, base, True, True, avoid)
+                default = self.adds_default(f"{folder}/{role}", write[2])
+                yield Way(Choice(), make, base, True, default, avoid)
                 break
         for role in roles:
             path = f"auth/token/create/{role}"
@@ -1517,7 +1543,7 @@ class Search:
 
                 more = {**found[1], "token_no_default_policy": True}
                 avoid = without_default("entry", self.can(holder, (*needs[0], more)))
-                yield Way(Choice(), make, "clean", True, True, avoid)
+                yield Way(Choice(), make, "clean", True, self.adds_default(path, found[2]), avoid)
         users = self.fill(holder, folder + "/", "/password", listed[0])
         myself = self.me["login"][1] if self.me["login"][0] == mount else None
         for user in dict.fromkeys(map(str.lower, [*users, *names, *([myself] if myself else ())])):
@@ -1612,7 +1638,7 @@ class Search:
 
                 more = {**found[1], "token_no_default_policy": True}
                 avoid = without_default("entry", self.can(holder, (*found[0][0][0], more)))
-                yield Way(Choice(), make, "clean", True, True, avoid)
+                yield Way(Choice(), make, "clean", True, self.adds_default(path, found[2]), avoid)
             yield from self.approle_in(holder, mount, role, listed)
 
     def approle_in(self, holder, mount, role, listed):
@@ -1733,7 +1759,7 @@ class Search:
         """Look for a way. With the tokens from the round `before`, for one that takes several."""
         self.holders = [Several(before), *before] if before else [self.own]
         self.tried = set()  # the tokens that were tried with all policies so far
-        self.offered = {}
+        self.offered, self.names_to_write = {}, {}
         seen = {(self.own.policies, "own", True, False, None)}
         carriers = []  # (token, way), without a way for the policies that the token has
         for holder in self.holders:  # the list grows while it is read
@@ -1759,11 +1785,7 @@ class Search:
 
     def offers(self, way):
         """The sets of policies that a way can give, as far as they are known."""
-        choice = way.choice
-        some = (choice.fixed, choice.allowed)
-        key = *(one if one is None else frozenset(one) for one in some), choice.globs, choice.denied, (
-            choice.subset
-        )
+        key = way.choice.key()
         if key not in self.offered:
             self.offered[key] = self.find_offers(way)
         return self.offered[key]
@@ -1867,7 +1889,10 @@ class Search:
                     write = self.writes_policy(writer, name)
                     if not write:
                         continue
-                    plan = self.plan(writer, holder, way, name, write)
+                    # The new token may also come first, because the server looks up a policy each time.
+                    plan = self.plan(writer, holder, way, name, write) or (
+                        way and self.plan(writer, holder, way, name, write, True)
+                    )
                     if not plan:
                         self.doubt("it knows a way, but one step there takes away the right for another")
                         continue
@@ -1886,6 +1911,13 @@ class Search:
 
     def writable(self, writer, choice):
         """Names of policies that this token may be able to write, among those of a choice."""
+        mine = [pattern for pattern, rule in writer.rights.rules.items() if rule.caps & set(WRITES)]
+        key = tuple(sorted(mine)), writer.rights.complete, choice.key()
+        if key not in self.names_to_write:
+            self.names_to_write[key] = self.find_writable(writer, choice)
+        return self.names_to_write[key]
+
+    def find_writable(self, writer, choice):
         names = {}
         for pattern in choice.patterns():
             for word in FILL:
@@ -1941,13 +1973,13 @@ class Search:
         what = f", which forbid {shorten(denies, 3)}," if denies else ""
         return (f"its other policies{what} leave enough",)
 
-    def plan(self, writer, holder, way, name, write):
+    def plan(self, writer, holder, way, name, write, way_first=False):
         """The steps as dicts, or None if they do not work one after the other.
 
         "by" is the number of the step that gave the token for it.
         """
         steps, number = [], {id(self.own): 0, id(self.holders[0]): 0}
-        written = set()  # the users and roles that the steps so far wrote
+        written = set()  # the users and roles that the steps so far wrote or changed
         entity = frozenset()  # the policies that they gave to the entity of the given token
         fine = True
 
@@ -1958,17 +1990,38 @@ class Search:
             fine = fine and self.still(step, token, entity - token.added) and (
                 self.write_again(step, token, written)
             )
-            if step.do in ("write_user", "write_approle", "write_token_role"):
-                written.add(step.needs[0].path)
-            if result and step.do in OWN:
-                entity |= result.added
+            place = step.entry()
+            if step.do in ("use_token_role", "use_approle", "reset_password") and place in written:
+                fine = False  # it no longer gives what it gave before
+            if step.do.startswith(("write_", "take_")) and place:
+                written.add(place)
+            if step.do in OWN:
+                entity |= result.added if result else gained
             steps.append({**step.as_dict(), "by": number[id(token)]})
             # Its entity and groups give the policies to the given token itself.
             number[id(result)] = 0 if step.do in OWN else len(steps)
 
-        for token in (*writer.chain(), *holder.chain()):
-            if id(token) not in number:
-                add(token.step, token.parent, token)
+        def follow(*tokens):
+            for token in tokens:
+                if id(token) not in number:
+                    add(token.step, token.parent, token)
+
+        def last_way():
+            fixed = way.choice.fixed
+            last = way.make(label(fixed) if fixed is not None else name)
+            if way.default and way.avoid and name != "default" and (
+                len(self.barrier(holder, way, name, True, entity))
+                < len(self.barrier(holder, way, name, False, entity))
+            ):
+                leave_out_default(last, way.avoid)
+            add(last, holder)
+            return bool(last.details.get("no_default")), 0 if way.base == "own" else len(steps)
+
+        gained = frozenset({name}) | frozenset(way.choice.fixed or () if way else ())
+        if way_first:
+            follow(*holder.chain())
+            bare, gives = last_way()
+        follow(*writer.chain(), *holder.chain())
         if way:
             text = f"write a policy {name} that allows everything"
         else:
@@ -1978,21 +2031,12 @@ class Search:
             )
             text = f"change the policy {name}, which {owner} has, so that it allows everything"
         add(Step("write_policy", text, *write, policy=name), writer)
-        if way:
-            fixed = way.choice.fixed
-            last = way.make(label(fixed) if fixed is not None else name)
-            if way.default and way.avoid and name != "default" and (
-                len(self.barrier(holder, way, name, True, entity))
-                < len(self.barrier(holder, way, name, False, entity))
-            ):
-                leave_out_default(last, way.avoid)
-            add(last, holder)
-        # The token that has full control after the last step.
-        gives = 0 if way and way.base == "own" else len(steps)
-        steps[-1]["full_control"] = gives if way else number[id(holder)]
-        steps[-1]["conditions"] += self.barrier(
-            holder, way, name, bool(steps[-1].get("no_default")), entity
-        )
+        if not way:
+            bare, gives = False, number[id(holder)]
+        elif not way_first:
+            bare, gives = last_way()
+        steps[-1]["full_control"] = gives  # the token that has it after the last step
+        steps[-1]["conditions"] += self.barrier(holder, way, name, bare, entity)
         return steps if fine else None
 
     def still(self, step, token, more):

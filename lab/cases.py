@@ -353,7 +353,7 @@ def role_lister(lab):
     """A policy that takes nothing away but the right to read the role ID."""
     hidden_role(lab)
     text = rule("auth/approle/role/ci/role-id", "list")
-    lab.good("PUT", "sys/policies/acl/role-lister", {"policy": text})
+    lab.good("PUT", "sys/policies/acl/lister", {"policy": text})
 
 
 def batch_if_not_asked(lab):
@@ -698,7 +698,7 @@ ALL = [
     Case("role-lister", "a policy that takes only the right to read a role ID", setup=role_lister,
          text=rule("auth/approle/role", "list") + rule("auth/approle/role/ci", "read")
          + rule("auth/approle/role/ci/*", "read") + rule("auth/token/create", "update") + SEE,
-         policies=["role-lister"], want="not certain", blind="same"),
+         policies=["lister"], want="not certain", blind="same"),
     Case("quick-role", "a token role for batch tokens, if the request asks for nothing else",
          text=rule("auth/token/create/quick", "update") + rule("auth/token/roles/quick", "read") + SEE,
          setup=batch_if_not_asked, want="yes", blind="same"),
