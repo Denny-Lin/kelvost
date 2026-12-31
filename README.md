@@ -1,4 +1,4 @@
-![kelvost. A line runs from initial access to a token. There, in the enumeration, it splits into six paths, and one of them, in red, leads on to privilege escalation and lateral movement.](https://raw.githubusercontent.com/Denny-Lin/kelvost/main/docs/line.png)
+![kelvost. A line runs from initial access to a token. There, in the enumeration, it splits into four paths, and one of them, in red, leads on to privilege escalation and lateral movement.](https://raw.githubusercontent.com/Denny-Lin/kelvost/main/docs/paths.png)
 
 **Find privilege escalation paths from one HashiCorp Vault or OpenBao token.**
 
