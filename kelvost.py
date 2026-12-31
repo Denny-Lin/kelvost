@@ -39,7 +39,7 @@ MOST_TOKENS = 50000  # that it follows
 MOST_SECONDS = 120  # of computing in the search, without the time that it waits for the server
 MOST_WAIT = 120  # seconds for one answer of the server
 MOST_PAUSE = 30  # seconds before the next try, if the server gets too many requests
-MOST_BYTES = 64 * 1024 * 1024  # in one answer
+MOST_BYTES = 16 * 1024 * 1024  # in one answer
 # What the default policy lets every token do. These rules take away nothing that matters.
 ABOUT_ITSELF = (
     "auth/token/lookup-self", "auth/token/renew-self", "auth/token/revoke-self", "sys/capabilities-self",
@@ -235,6 +235,11 @@ class Server:
                 self.sent += 1
                 return answer, text
             except ssl.SSLCertVerificationError as error:
+                if error.verify_code in (62, 64):  # another host name or another address
+                    raise Failure(
+                        f"the certificate of {self.name} is for another name: {error.verify_message}\n"
+                        "Use the name that is in the certificate. In a test network, -k accepts any."
+                    ) from None
                 raise Failure(
                     f"the certificate of {self.name} is not trusted: {error.verify_message}\n"
                     "Give the certificate of its authority with --ca-cert. In a test network, "
@@ -292,11 +297,12 @@ class Server:
                 other = place.netloc and f"{place.scheme or 'http'}://{place.netloc}"
             except ValueError:
                 other = "another address"
-            if not other:  # the path in another spelling
-                return 400, None
+            if not other:  # such as the page of a proxy to log in
+                self.failed[path] = answer.status
+                return 0, None
             raise Failure(f"{self.name} sends requests on to {other}. Use that address instead.")
         try:
-            data = json.loads(text) if text else None
+            data = json.loads(text, parse_int=short_number) if text else None
         except (ValueError, RecursionError):
             if not self.secure and b"HTTPS server" in text[:1000]:
                 raise Failure(f"{self.name} speaks https. Write https:// in front of the address.") from None
@@ -305,7 +311,7 @@ class Server:
                 raise Failure(f"{self.name} does not answer like Vault or OpenBao") from None
         if answer.status == 429:
             raise Failure(f"{self.name} still refuses more requests after some pauses (error 429)")
-        if answer.status >= 400 and not isinstance(data, dict) and path != "sys/seal-status":
+        if answer.status >= 400 and not own_error(data) and path != "sys/seal-status":
             # Not from the server itself, but from something in front of it. So a 404 does not tell
             # that there is nothing.
             self.failed[path] = answer.status
@@ -347,6 +353,21 @@ class Server:
             return None
         keys = data.get("keys")
         return tuple(name for name in keys if isinstance(name, str)) if isinstance(keys, list) else ()
+
+
+def own_error(data):
+    """Whether this is how Vault and OpenBao tell an error, and not something in front of them."""
+    if not isinstance(data, dict):
+        return False
+    errors = data.get("errors")
+    return "data" in data or isinstance(errors, list) and all(isinstance(error, str) for error in errors)
+
+
+def short_number(text):
+    """Python 3.9 would work on a very long number for hours."""
+    if len(text) > 100:
+        raise ValueError("this number is too long")
+    return int(text)
 
 
 # ---------------------------------------------------------------- patterns
@@ -2899,11 +2920,12 @@ def own_texts(search, rights, comparable):
 
 def clean(text):
     """Text from the server without characters that could upset a terminal."""
-    return "".join(letter if letter.isprintable() else "?" for letter in str(text))
+    text = "".join(letter if letter.isprintable() else "?" for letter in str(text))
+    return re.sub(r"(?<=\S)\s{3,}", "  ", text)
 
 
 def shorten(names, most=8):
-    names = [re.sub(r"\s{3,}", "  ", name) for name in names]
+    names = [re.sub(r"\s{3,}", "  ", name) for name in names]  # also at the start of a name
     more = f" and {len(names) - most} more" if len(names) > most else ""
     return ", ".join(names[:most]) + more
 
@@ -2995,7 +3017,11 @@ def show(report):
         out(f"The server answered with an error at {shorten(report['errors'], 3)}.")
     if report["stopped_early"]:
         out("")
-        out("It stopped early, because there was too much to look at or the token has no uses left.")
+        early = any(reason.startswith("it stopped early") for reason in report["full_control"]["reasons"])
+        out(
+            f"{'It stopped early' if early else 'The list of secrets may not be complete'}, because there "
+            "was too much to look at or the token has no uses left."
+        )
     for note in report["notes"]:
         out(f"Note: {note}")
     print("\n".join(map(clean, lines)))

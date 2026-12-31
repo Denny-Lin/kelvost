@@ -5,6 +5,7 @@
 import contextlib
 import http.server
 import io
+import itertools
 import json
 import socket
 import ssl
@@ -1035,6 +1036,8 @@ class Network(unittest.TestCase):
                 status, text = answers[min(len(asked), len(answers)) - 1]
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(text)))
+                if status == 302:
+                    self.send_header("Location", "/login")
                 if status == 429:
                     self.send_header("Retry-After", "0")
                 self.end_headers()
@@ -1047,7 +1050,7 @@ class Network(unittest.TestCase):
 
         web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         web.daemon_threads = True
-        threading.Thread(target=web.serve_forever, daemon=True).start()
+        threading.Thread(target=web.serve_forever, args=(0.01,), daemon=True).start()
         self.addCleanup(web.server_close)
         self.addCleanup(web.shutdown)
         server = kelvost.Server(f"http://127.0.0.1:{web.server_port}", "secret-token")
@@ -1071,8 +1074,9 @@ class Network(unittest.TestCase):
 
     def test_an_error_page_of_a_proxy(self):
         """It says nothing about what is on the server, so it must not count as "nothing there"."""
-        for status in (403, 404, 405, 502, 503):
-            server, _ = self.serve([(status, b"<html>no</html>")])
+        pages = b"<html>no</html>", b'{"message": "no route"}', b'{"errors": [{"code": 1}]}', b"[]", b""
+        for status, page in [*itertools.product((403, 404, 405, 502, 503), pages), (302, b"")]:
+            server, _ = self.serve([(status, page)])
             self.assertIsNone(server.read("sys/policies/acl/a"))
             self.assertIsNone(server.names("sys/policies/acl"))
             self.assertEqual(set(server.failed), {"sys/policies/acl/a", "sys/policies/acl"})
@@ -1086,6 +1090,11 @@ class Network(unittest.TestCase):
         with self.assertRaisesRegex(kelvost.Failure, "error 502"):
             kelvost.examine(server)
         self.assertEqual(len(asked), 2)
+
+    def test_a_very_long_number(self):
+        server, _ = self.serve([(200, b'{"data": %s}' % (b"9" * 400000))])
+        with self.assertRaisesRegex(kelvost.Failure, "does not answer like"):
+            server.read("sys/policies/acl/a")
 
     def test_limited_uses_and_connections(self):
         """A lost request would cost a use, so none goes over a connection that may be closed."""
