@@ -1,4 +1,4 @@
-![kelvost. A line from initial access to a token, where many thin paths fan out. One of them, in red, leads on to privilege escalation and lateral movement.](https://raw.githubusercontent.com/Denny-Lin/kelvost/main/docs/path.png)
+![kelvost. A line from initial access to a token, where many thin paths fan out. One of them, in red, leads on to privilege escalation and lateral movement.](https://raw.githubusercontent.com/Denny-Lin/kelvost/main/docs/kelvost.png)
 
 **Find privilege escalation paths from one HashiCorp Vault or OpenBao token.**
 
