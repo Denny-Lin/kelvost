@@ -58,6 +58,11 @@ class Fake(kelvost.Server):
             exact, wide = {}, {}
             for pattern, rule in self.whole.rules.items():
                 shown = {"capabilities": sorted(rule.caps)}
+                if self.plugin == "vault":  # it also shows the limits
+                    shown["allowed_parameters"] = rule.allowed
+                    shown["denied_parameters"] = rule.denied
+                    shown["required_parameters"] = sorted(rule.required)
+                    shown["min_wrapping_ttl"] = int(bool(rule.wrap))
                 if kelvost.is_plus(pattern):
                     if self.plugin == "vault":
                         wide[pattern] = shown
@@ -998,6 +1003,52 @@ class Names(unittest.TestCase):
             if wanted == "yes":
                 self.assertEqual(result["steps"][0]["do"], "use_token_role")
 
+    def test_a_rule_with_a_slash_keeps_the_limits(self):
+        """Only one of the two rules counts, and which one depends on the version."""
+        path = "sys/policies/acl/mine/"
+        note = 'allowed_parameters = {"note" = []}'
+        wide = rule("sys/policies/acl/*", "read", "update", more=note)
+        for text, versions in (
+            (rule("sys/policies/acl/*", "read") + rule(path, "update", more='min_wrapping_ttl = "1h"'), ["2.2.2"]),
+            (rule("sys/policies/acl/*", "read") + rule(path, "update", more=note), ["2.2.2"]),
+            (wide + rule(path, "update"), ["1.20.4", "2.7.4"]),
+        ):
+            for version in versions:
+                plugin = "bao" if version == "2.7.4" else "vault"
+                server = Fake({"mine": text}, ["mine"], version=version, plugin=plugin)
+                self.assertNotEqual(kelvost.examine(server)["full_control"]["answer"], "yes", (text, version))
+
+    def test_a_batch_token_that_may_change_its_login(self):
+        text = rule("auth/token/create", "update", "sudo")
+        for more, wanted in ("", "no"), (rule("sys/mounts/auth/jwt/tune", "update", "sudo"), "not certain"):
+            self.assertEqual(self.answer(text + more, me={"type": "batch"})["answer"], wanted)
+        more = rule("sys/mounts/*", "update")
+        self.assertEqual(self.answer(more)["answer"], "no")
+
+    def test_the_policy_default_ceiling(self):
+        """Its name looks special, but it can be written like any other."""
+        text = rule("sys/policies/acl/default-ceiling", "update")
+        result = self.answer(text, policies={"default-ceiling": ""}, own=("mine", "default-ceiling"))
+        self.assertEqual(result["answer"], "yes")
+
+    def test_a_password_where_logins_give_batch_tokens(self):
+        text = rule("auth/userpass/users/bob/password", "update") + rule("auth/userpass/users/bob", "read")
+        policies = {"admin": ADMIN, "free": rule("auth/token/create", "update", "sudo")}
+        reads = {"auth/userpass/users/bob": {"token_policies": ["free"], "token_no_default_policy": True}}
+        for kind in "service", "batch":
+            server = Fake({"mine": text + self.MORE, **policies}, ["mine"], reads)
+            ask_ = server.ask
+
+            def tuned(method, path, body=None, ask_=ask_, kind=kind):
+                status, data = ask_(method, path, body)
+                if path == "sys/internal/ui/mounts":
+                    data["auth"]["userpass/"]["config"] = {"token_type": kind}
+                return status, data
+
+            server.ask = tuned
+            steps = kelvost.examine(server)["full_control"]["steps"] or []
+            self.assertEqual("create_token" in [step["do"] for step in steps], kind == "service")
+
     def test_the_steps_name_what_leaves_the_entity(self):
         text = rule("auth/token/create", "update", "sudo") + rule("sys/policies/acl/team", "update")
         for entity in "", "e1":
@@ -1009,8 +1060,11 @@ class Names(unittest.TestCase):
         for path, more, wanted in (
             ("old/a", "patch", []),
             ("kv/data/a", "patch", ["change"]),
+            ("kv/destroy/a", "update", ["destroy"]),
+            ("kv/destroy/a", "no versions", []),
         ):
-            text = rule(path, more) + rule("kv/metadata/*", "list") + rule("old/", "list") + SEE
+            limits = 'denied_parameters = {"versions" = []}' if more == "no versions" else ""
+            text = rule(path, more.replace("no versions", "update"), more=limits) + rule("kv/metadata/*", "list") + rule("old/", "list") + SEE
             server = Fake({"mine": text}, ["mine"], lists=lists)
             server.mounts = {
                 "kv/": {"type": "kv", "options": {"version": "2"}}, "old/": {"type": "kv", "options": {}},

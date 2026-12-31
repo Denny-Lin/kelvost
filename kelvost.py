@@ -31,7 +31,7 @@ import urllib.parse
 __version__ = "0.1.0"
 
 WRITES = ("create", "update", "patch")
-NOT_ASSIGNABLE = {"root", "response-wrapping", "control-group", "default-ceiling"}
+NOT_ASSIGNABLE = {"root", "response-wrapping", "control-group"}
 MOST_LISTS = 2000  # folders and other lists that it asks for in total
 MOST_READS = 2000  # policies, roles and users that it reads in total
 MOST_KEYS = 5000  # secrets that it looks at
@@ -655,6 +655,8 @@ ANY = object()  # a value that the user of the token can choose freely
 class Rights:
     """All rules that count for one token."""
 
+    either_slash = False  # whether this server takes a rule with or without a slash at the end for the other
+
     def __init__(self, complete=True):
         self.rules = {}  # pattern: Rule
         self.vague = set()  # patterns that may be forbidden, depending on the login
@@ -708,12 +710,11 @@ class Rights:
                     rank = priority(pattern)
                     if best is None or rank > best:
                         best, found = rank, rule
-        # From 2.2.2 on, Vault takes an exact rule with or without a slash at the end for the other.
+        # From 2.2.2 on, Vault takes an exact rule with or without a slash at the end for the other. Only
+        # that one counts then, with its own limits, and no wider one.
         twin = self.rules.get(path[:-1] if path.endswith("/") else path + "/")
         if twin and path not in self.rules and not path.endswith("*"):
-            if found is None or found.denies:
-                return twin, False
-            return (Rule(found.caps | twin.caps) if twin.caps - found.caps else found), False
+            return twin if self.either_slash or found is None or found.denies else found, False
         if found is None or found.denies:
             return found, True
         # Newer versions also let a deny count for other upper and lower case, and with or
@@ -1074,7 +1075,8 @@ class Search:
             refused = Rule(rule.caps, required=rule.required, wrap=rule.wrap, extra=rule.extra).refuses({})
         else:
             refused = rule.refuses(data or {})
-            if self.server.renames and path.startswith("auth/") and {*TWINS} & {*(data or ())}:
+            two_names = path.startswith("auth/") and not path.startswith("auth/token/")
+            if self.server.renames and two_names and {*TWINS} & {*(data or ())}:
                 other = {TWINS.get(key, key): value for key, value in data.items()}
                 if refused is False and rule.refuses(other):
                     refused = "a limit on one of policies and token_policies does not count for the other"
@@ -1785,7 +1787,8 @@ class Search:
                 text = f"set a new password for the user {user} at {mount[:-1]} and log in as this user"
                 return Step("reset_password", text, needs, all_, mount=mount, user=user)
 
-            yield Way(Choice(fixed=policies_of(info)), make, "clean", creates(info))
+            new = creates(info, self.server.tuned.get(mount))
+            yield Way(Choice(fixed=policies_of(info)), make, "clean", new)
 
     def approle_ways(self, holder, mount):
         folder = mount + "role"
@@ -1918,7 +1921,8 @@ class Search:
             text = f"log in with the AppRole {role} at {mount[:-1]}"
             return Step("use_approle", text, needs, conditions, mount=mount, role=role, does=does)
 
-        yield Way(Choice(fixed=policies_of(info)), make, "clean", creates(info))
+        new = creates(info, self.server.tuned.get(mount))
+        yield Way(Choice(fixed=policies_of(info)), make, "clean", new)
 
     # Putting it together
 
@@ -2322,10 +2326,17 @@ class Search:
         known = {**{f"auth/{mount}": kind for mount, kind in server.logins.items()}}
         fine = list(HARMLESS)
         fine += [path + "*" for path, kind in known.items() if kind in ("userpass", "approle")]
+        childless = any(not holder.creates for holder in self.holders)
         for holder in self.holders:
             for pattern, rule in sorted(holder.rights.rules.items()):
                 if rule.denies:
                     continue
+                if childless and rule.caps & set(WRITES) and meet(
+                    tokens(pattern), tokens("sys/mounts/auth/*"), "x"
+                ):
+                    self.doubt(
+                        f"it can write to {pattern}, and with it change which type of token a login gives"
+                    )
                 if "read" in rule.caps and any(
                     meet(tokens(pattern), tokens(path), "x") for path in TELLING
                 ):
@@ -2643,15 +2654,15 @@ def kv_reach(search, mount, version):
             rule, _ = search.own.rights.find(before + key)
             if may is None:
                 may = rule.caps if rule else frozenset()
-            sends = {"change": {"data": ANY}}.get(word, {})
-            sends = sends if version == 2 else {}
-            if rule and word == "change" and ("*" in rule.denied or rule.refuses(sends) is True):
+            sends = {"data": ANY} if word == "change" and version == 2 else {}
+            if before.endswith(("/delete/", "/destroy/")):
+                sends = {"versions": ANY}
+            limited = rule and (sends or word == "change")
+            if limited and ("*" in rule.denied or rule.refuses(sends) is True):
                 continue
             if "root" in may or may & set(some):
                 # The rule asks for a wrapped answer, so a plain request is refused.
                 end = " (only wrapped)" if rule and rule.wrap else ""
-                if before.endswith(("/delete/", "/undelete/", "/destroy/")):
-                    sends = {"versions": ANY}
                 missing = sorted(rule.required - set(sends)) if rule else ()
                 if missing:
                     end += f" (only if the request names {', '.join(missing)})"
@@ -2795,9 +2806,11 @@ def examine(server, spend=False):
         facts["blind"] = "this server does not show it those of its own rules that contain a +"
     release = [int(part) for part in re.findall(r"\d+", version)[:3]]
     if product == "Vault":
+        Rights.either_slash = release >= [2, 2, 2]
         server.lowers = server.lowers_roles = release >= [2, 1, 2]
         server.lowers_identity = release >= [2, 2, 0]
     else:
+        Rights.either_slash = False
         server.at_names = True
         server.renames = release >= [2, 7, 4]
         server.lowers = release >= [2, 6, 3]

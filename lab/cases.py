@@ -793,6 +793,12 @@ ALL = [
          text=rule("auth/token/create/odd", "update", more='denied_parameters = { "policies" = [] }')
          + rule("auth/token/roles/odd", "read") + SEE, setup=forbidden_default, blind="same",
          want="not certain"),
+    Case("slash-limits", "a rule with a slash at the end, and a wide one with limits",
+         text=rule("sys/policies/acl/slash-limits/", "update")
+         + rule("sys/policies/acl/*", "read", "update", more='allowed_parameters = { "note" = [] }'),
+         want="not certain", blind="same", taken=True),
+    Case("ceiling", "it may write a policy that it has, with a name that looks special", want="yes",
+         text=rule("sys/policies/acl/default-ceiling", "update") + SEE, policies=["default-ceiling"]),
     # Special tokens
     Case("no-default", "a token that cannot see anything about itself", policies=["orders"],
          no_default_policy=True, want="not certain", options=["--spend-uses"]),
