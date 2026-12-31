@@ -1049,6 +1049,40 @@ class Names(unittest.TestCase):
             steps = kelvost.examine(server)["full_control"]["steps"] or []
             self.assertEqual("create_token" in [step["do"] for step in steps], kind == "service")
 
+    def test_a_prefix_where_names_can_be_read_but_not_listed(self):
+        # That there is no user dev-new says nothing about others that begin with dev-.
+        for text in (
+            rule("auth/userpass/users/dev-*", "read", "update"),
+            rule("auth/token/create/ci-*", "update") + rule("auth/token/roles/ci-*", "read"),
+            rule("auth/approle/role/dev-*", "read", "update"),
+        ):
+            result = self.answer(text)
+            self.assertEqual(result["answer"], "not certain", text)
+            self.assertIn("not see which", str(result["reasons"]))
+        text = rule("auth/token/create/ci", "update") + rule("auth/token/roles/ci", "read")
+        self.assertEqual(self.answer(text)["answer"], "no")  # this one is really not there
+
+    def test_new_names_come_before_those_that_exist(self):
+        text = rule("auth/userpass/users/dev-*", "create", "update", "read") + rule("auth/userpass/users", "list")
+        reads = {"auth/userpass/users/dev-al": {"token_policies": ["x"]}}
+        result = self.answer(text, reads, {"auth/userpass/users": ["dev-al"]})
+        self.assertIn("dev-new", result["steps"][0]["text"])
+
+    def test_an_approle_that_can_do_without_a_secret_id(self):
+        role = "auth/approle/role/app"
+        text = rule(role + "/*", "read", "update") + rule(role, "read")
+        text += rule(role + "/secret-id", "deny") + rule(role + "/custom-secret-id", "deny")
+        result = self.answer(text, {role: {"token_policies": ["admin"], "bind_secret_id": True}})
+        self.assertEqual(result["answer"], "not certain")
+
+    def test_mounts_that_the_server_hides(self):
+        text = rule("k*", "read", "list") + rule("kvx/", "deny") + SEE
+        self.assertIn("kvx/", str(kelvost.examine(Fake({"mine": text}, ["mine"]))["notes"]))
+        text = rule("k*", "read", "list") + rule("kv/data/a", "deny") + SEE
+        self.assertEqual(kelvost.examine(Fake({"mine": text}, ["mine"]))["notes"], [])
+        text = rule("auth/ld*", "update") + rule("auth/ldap/", "deny")
+        self.assertIn("auth/ldap/", str(self.answer(text)["reasons"]))
+
     def test_the_steps_name_what_leaves_the_entity(self):
         text = rule("auth/token/create", "update", "sudo") + rule("sys/policies/acl/team", "update")
         for entity in "", "e1":

@@ -87,7 +87,8 @@ It was tried on Vault 1.20.4 and 2.2.2, and on OpenBao 2.4.4, 2.7.1 and 2.7.4.
 - It does not look into namespaces, and was never tried with Vault Enterprise.
 - It does not open secrets. A secret may hold a stronger token or password.
 - It knows no security holes of the server.
-- It does not tell what the token can do with the systems behind a secret engine.
+- It does not tell what the token can do with the systems behind a secret engine, or if a certificate that
+  it can issue is good for a login.
 
 ## Being considered
 

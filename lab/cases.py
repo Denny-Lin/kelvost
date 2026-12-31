@@ -801,6 +801,16 @@ ALL = [
          want="yes", blind="same"),
     Case("ceiling", "it may write a policy that it has, with a name that looks special", want="yes",
          text=rule("sys/policies/acl/default-ceiling", "update") + SEE, policies=["default-ceiling"]),
+    Case("prefix-role", "it may read and use token roles with a prefix, but not list them", want="not certain",
+         text=rule("auth/token/create/op*", "update") + rule("auth/token/roles/op*", "read") + SEE,
+         blind="same", taken=True),
+    Case("prefix-user", "the same for users", want="not certain", blind="same", taken=True,
+         text=rule("auth/userpass/users/ali*", "read", "update") + SEE + SEE_MFA),
+    Case("no-secret-id", "it may change an AppRole, but not get a secret ID", want="not certain",
+         text=rule("auth/approle/role/platform/*", "read", "update") + rule("auth/approle/role/platform", "read")
+         + rule("auth/approle/role/platform/secret-id", "deny")
+         + rule("auth/approle/role/platform/custom-secret-id", "deny") + SEE + SEE_MFA,
+         blind="same", taken=True),
     # Special tokens
     Case("no-default", "a token that cannot see anything about itself", policies=["orders"],
          no_default_policy=True, want="not certain", options=["--spend-uses"]),
