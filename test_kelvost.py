@@ -1090,6 +1090,54 @@ class Names(unittest.TestCase):
         result = self.answer(text, reads, {"auth/token/roles": ["ci"]}, policies={"app": rule("kv/data/a", "read")})
         self.assertEqual((result["answer"], result["reasons"]), ("no", []))
 
+    def test_a_policy_of_the_entity_that_it_cannot_read(self):
+        text = rule("sys/policies/acl/power", "deny") + rule("auth/token/create/ci", "update")
+        text += rule("auth/token/roles/ci", "read") + rule("auth/token/roles", "list")
+        for own, wanted in (text, "not certain"), (text.replace('"deny"', '"read"', 1), "yes"):
+            result = self.answer(
+                own, {"auth/token/roles/ci": {"allowed_policies": ["x"]}}, {"auth/token/roles": ["ci"]},
+                policies={"power": rule("sys/policies/acl/power", "update"), "x": ""}, own=("mine", "power"),
+                me={"policies": ["mine"], "identity_policies": ["power"], "entity_id": "e1"},
+            )  # fmt: skip
+            self.assertEqual(result["answer"], wanted)
+
+    def test_a_folder_beside_the_transit_keys(self):
+        # Some versions list import/ there, once a key was imported.
+        text = rule("transit/keys", "list") + rule("transit/decrypt/*", "update") + rule("transit/keys/*", "read")
+        reads = {"transit/keys/a": {"supports_decryption": True}}
+        server = Fake({"mine": text}, ["mine"], reads, {"transit/keys": ["import/", "a", ""]})
+        server.mounts = {"transit/": {"type": "transit"}}
+        uses = [use["name"] for one in kelvost.examine(server)["secrets"] for use in one.get("uses", ())]
+        self.assertEqual(uses, ["a"])
+
+    def test_what_makes_it_doubt(self):
+        def answer(change):
+            server = Fake({"mine": self.MORE}, ["mine"])
+            ask_ = server.ask
+            server.ask = lambda method, path, body=None: change(server, path) or ask_(method, path, body)
+            return kelvost.examine(server)
+
+        self.assertEqual(answer(lambda *_: None)["full_control"]["answer"], "no")
+
+        def fails(server, path):
+            if path == "sys/policies/acl/mine":
+                server.failed[path] = 502
+                return 502, None
+
+        for change in (
+            fails,
+            lambda _, path: (200, {}) if path == "sys/internal/ui/resultant-acl" else None,
+            lambda _, path: (200, {"exact_paths": {}}) if path == "sys/internal/ui/resultant-acl" else None,
+            lambda _, path: (404, None) if path == "sys/internal/ui/mounts" else None,
+            lambda _, path: (200, {}) if path == "sys/internal/ui/mounts" else None,
+            lambda _, path: (200, {"keys": ["team/"]}) if path == "sys/internal/ui/namespaces" else None,
+        ):
+            self.assertEqual(answer(change)["full_control"]["answer"], "not certain")
+        with self.assertRaisesRegex(kelvost.Failure, "sealed"):
+            answer(lambda _, path: (200, {"sealed": True}) if path == "sys/seal-status" else None)
+        with self.assertRaisesRegex(kelvost.Failure, "a few more times"):
+            answer(lambda _, path: (200, {"num_uses": 9}) if path == "auth/token/lookup-self" else None)
+
     def test_a_prefix_where_names_can_be_read_but_not_listed(self):
         # That there is no user dev-new says nothing about others that begin with dev-.
         for text in (
@@ -1258,6 +1306,24 @@ class Network(unittest.TestCase):
         self.assertIn("a?[2J?Full control: no", out.getvalue())
         self.assertNotIn("\x1b", out.getvalue())
         self.assertNotIn("\u202e", out.getvalue())
+
+    def test_names_in_addresses_and_redirects(self):
+        server, asked = self.serve([(200, b'{"request_id": "r", "data": {"policy": ""}}')])
+        server.read("sys/policies/acl/a b?c%d#é")
+        self.assertEqual(asked[0][1], "/v1/sys/policies/acl/a%20b%3Fc%25d%23%C3%A9")
+
+    def test_json_and_what_a_mistake_says(self):
+        report = {"text": "a"}
+        with unittest.mock.patch.object(kelvost, "examine", lambda *_: report), (
+            unittest.mock.patch.dict("os.environ", {"VAULT_TOKEN": "t"})
+        ), contextlib.redirect_stdout(io.StringIO()) as out:  # fmt: skip
+            kelvost.main(["https://vault.example.com", "--json"])
+        self.assertEqual(json.loads(out.getvalue()), report)
+        with unittest.mock.patch.object(kelvost, "main", side_effect=ValueError("secret-token")):
+            with self.assertRaises(SystemExit) as caught:
+                kelvost._run()
+        self.assertIn("ValueError in line", caught.exception.code)
+        self.assertNotIn("secret-token", caught.exception.code)
 
     def test_ctrl_c_and_warnings(self):
         with unittest.mock.patch.object(kelvost, "main", side_effect=KeyboardInterrupt):

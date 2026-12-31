@@ -97,6 +97,7 @@ def fill(lab):
         })  # fmt: skip
     lab.good("POST", "transit/keys/payments")
     lab.good("POST", "transit/keys/orders")
+    lab.good("GET", "transit/wrapping_key")  # from then on, some versions list import/ beside the keys
     lab.good("POST", "transit/keys/release", {"type": "ed25519", "exportable": True})
     lab.good("POST", "pki/root/generate/internal", {"common_name": "lab", "ttl": "24h"})
     lab.good("POST", "pki/roles/web", {"allowed_domains": "example.com", "allow_subdomains": True})
@@ -306,6 +307,12 @@ def hidden_role(lab):
 
 def harmless_role(lab):
     lab.good("POST", "auth/token/roles/orders-only", {"allowed_policies": ["orders"], "orphan": True})
+
+
+def hidden_power(lab):
+    lab.good("PUT", "sys/policies/acl/power", {"policy": rule("sys/policies/acl/power", "update")})
+    lab.good("POST", "identity/entity/name/carol", {"policies": ["power"]})
+    lab.good("POST", "auth/token/roles/child", {"allowed_policies": ["orders"]})
 
 
 def comma_role(lab):
@@ -828,6 +835,10 @@ ALL = [
          text=rule("auth/token/create", "update") + rule("auth/token/create/orders-only", "update")
          + rule("auth/token/roles/*", "read") + rule("auth/token/roles", "list") + SEE + SEE_MFA,
          setup=harmless_role, blind="same"),
+    Case("hidden-power", "a child token leaves the login policy behind, which stops one of the entity",
+         text=rule("sys/policies/acl/power", "deny") + rule("auth/token/create/child", "update")
+         + rule("auth/token/roles/child", "read") + rule("auth/token/roles", "list") + SEE + SEE_MFA,
+         login="carol", setup=hidden_power, want="not certain", blind="same", taken=True),
     Case("approle-opened", "it may change an AppRole, but not get a secret ID", want="not certain",
          text=rule("auth/approle/role/platform/*", "read", "update") + rule("auth/approle/role/platform", "read")
          + rule("auth/approle/role/platform/secret-id", "deny")

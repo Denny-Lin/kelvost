@@ -55,7 +55,7 @@ Be aware of this:
   `kelvost` does not hide.
 - A run can send many requests, about one for each policy, folder, user and role that the token can
   see, and one for every 100 paths on which it asks for its rights, such as names of secrets.
-- It stops after 2000 lists, 2000 reads, 5000 names of secrets or about two minutes of computing in
+- It stops after 2000 lists, 2000 reads, 5000 names of secrets in an engine or about two minutes of computing in
   the search for full control, and says so. The time that it waits for the server does not count, but no
   single answer may take longer than two minutes, or be silent for one.
 - If the server refuses requests because there are too many (error 429), it waits and tries again, up to

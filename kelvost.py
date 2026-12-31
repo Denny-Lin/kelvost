@@ -300,7 +300,8 @@ class Server:
                 other = place.netloc and f"{place.scheme or 'http'}://{place.netloc}"
             except ValueError:
                 other = "another address"
-            if not other:  # such as the page of a proxy to log in
+            here = f"{'https' if self.secure else 'http'}://{self.name}"
+            if not other or other.lower() == here.lower():  # such as the page of a proxy to log in
                 self.failed[path] = answer.status
                 return 0, None
             raise Failure(f"{self.name} sends requests on to {other}. Use that address instead.")
@@ -1216,7 +1217,12 @@ class Search:
             ):
                 return (), False
         names = self.server.names(folder)
-        return (names, self.whole_list(folder)) if names is not None else ((), False)
+        if names is None:
+            return (), False
+        if folder != "sys/policies/acl":
+            # Some versions list import/ beside the transit keys, once a key was imported.
+            names = tuple(name for name in names if name and "/" not in name)
+        return names, self.whole_list(folder)
 
     def whole_list(self, folder):
         """Whether a list has all names. OpenBao may leave some out, and only the policy says so."""
@@ -2113,7 +2119,10 @@ class Search:
             names |= self.own.policies | holder.added
             blind = blind or unseen
         elif way.base == "entity":
-            more, _, unseen = self.together({*self.me["identity_policies"], *holder.added}, True)
+            more, lost, unseen = self.together({*self.me["identity_policies"], *holder.added}, True)
+            if lost and self.forbidden(self.own):
+                # Without the policies of the login, one of these may give more than it does now.
+                self.doubt(f"it can get a token with the policy {label(lost)}, but not see what that allows")
             rights |= more
             names |= frozenset(self.me["identity_policies"]) | holder.added
             blind = blind or unseen
@@ -2816,8 +2825,8 @@ def examine(server, spend=False):
         me = None
         if not spend:
             raise Failure(
-                "the server refuses to say anything about this token. It is wrong or expired, or it "
-                "may not look itself up.\nIn the last case, nothing tells if it can be used only a "
+                "the server refuses to say anything about this token. It is wrong, expired or from a "
+                "namespace, or it may not look itself up.\nIn the last case, nothing tells if it can be used only a "
                 "few times. To go on anyway, add --spend-uses."
             )
     if me and isinstance(me.get("num_uses"), int) and me["num_uses"] < 0:
@@ -2831,10 +2840,14 @@ def examine(server, spend=False):
             )
         server.uses = int(me["num_uses"])
     status, mounts = server.ask("GET", "sys/internal/ui/mounts")
-    no_mounts = status != 200 or mounts is None
+    no_mounts = status != 200 or not mounts
     if no_mounts:
         mounts = {}
     status, shown = server.ask("GET", "sys/internal/ui/resultant-acl")
+    fields = {"exact_paths", "glob_paths"}
+    if status == 200 and shown is not None and not shown.get("root") and not fields <= set(shown):
+        server.failed["sys/internal/ui/resultant-acl"] = status
+        shown = None
     shown = shown if status == 200 else None
     # The list of mounts needs no right of its own, only a token that is valid.
     if me is None and shown is None and not mounts.get("secret") and not mounts.get("auth"):
