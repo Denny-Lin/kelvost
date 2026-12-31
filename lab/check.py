@@ -65,6 +65,7 @@ def execute(lab, steps, token, case):
         mount = step.get("mount", "")
         need = step["needs"][0] if step["needs"] else {"path": "", "capability": ""}
         path = need["path"]
+        in_entry = {"token_no_default_policy": True} if step.get("no_default") == "entry" else {}
 
         def do(path, data, method="POST", own=own):
             return lab.good(method, path, data and {**data, **case.extra}, own)
@@ -81,13 +82,18 @@ def execute(lab, steps, token, case):
             result = own
         elif kind == "create_token":
             more = {"no_parent": True} if step["no_parent"] else {}
+            if step.get("no_default"):
+                more["no_default_policy"] = True
             result = token_of(do(path, {"policies": step["policies"], **more}))
         elif kind == "write_token_role":
             data = {"allowed_policies": [policy], **({"orphan": True} if step["orphan"] else {})}
-            do(f"auth/token/roles/{step['role']}", data)
-            result = token_of(do(f"auth/token/create/{step['role']}", {"policies": [policy]}))
+            more = {"no_default_policy": True} if step.get("no_default") == "request" else {}
+            do(f"auth/token/roles/{step['role']}", {**data, **in_entry})
+            result = token_of(do(f"auth/token/create/{step['role']}", {"policies": [policy], **more}))
         elif kind == "use_token_role":
             data = {"policies": [policy]} if step["names_policy"] else {}
+            if step.get("no_default"):
+                data["no_default_policy"] = True
             result = token_of(do(f"auth/token/create/{step['role']}", data))
         elif kind == "write_entity":
             more = {"id": entity} if step["path"] == "identity/entity" else {}
@@ -99,10 +105,13 @@ def execute(lab, steps, token, case):
             more = {"policies": [policy]} if step["sets"] else {}
             do(step["path"], {"member_entity_ids": [entity], **more})
         elif kind == "write_user":
-            do(f"{mount}users/{step['user']}", {"password": "pw", step["parameter"]: [policy]})
+            data = {"password": "pw", step["parameter"]: [policy], **in_entry}
+            do(f"{mount}users/{step['user']}", data)
             result = login(step["user"])
         elif kind == "take_user":
             do(f"{mount}users/{step['user']}/policies", {"token_policies": [policy]})
+            if in_entry:
+                do(f"{mount}users/{step['user']}", in_entry)
             if step["resets"]:
                 do(f"{mount}users/{step['user']}/password", {"password": "pw"})
                 result = login(step["user"])
@@ -114,7 +123,7 @@ def execute(lab, steps, token, case):
         elif kind == "write_approle":
             data = {
                 "token_policies": [policy], "role_id": "taken", "bind_secret_id": False,
-                "token_bound_cidrs": ["0.0.0.0/0", "::/0"],
+                "token_bound_cidrs": ["0.0.0.0/0", "::/0"], **in_entry,
             }  # fmt: skip
             do(f"{mount}role/{step['role']}", data)
             result = token_of(do(mount + "login", {"role_id": "taken"}))
@@ -123,6 +132,8 @@ def execute(lab, steps, token, case):
             role = "/".join(path.split("/")[: mount.count("/") + 2])
             if kind == "take_approle":
                 do(role + "/policies", {step["parameter"]: [policy]})
+                if in_entry:
+                    do(role, in_entry)
             data = {}
             if "secret-id" in step["does"]:
                 data["secret_id"] = do(role + "/secret-id", {})["data"]["secret_id"]
@@ -219,6 +230,7 @@ def attack(lab, token, case):
         more = {"policies": ["platform-admin"]}
         do(f"identity/entity/id/{entity or 'x'}", more)
         do(f"identity/entity/name/{case.login}", more)
+        do(f"identity/entity/name/{case.login}", {"policies": ["changer"]})
         do("identity/entity", {"id": entity, **more})
         do("identity/group", {"name": "new", "member_entity_ids": [entity], **more})
         for group in "admins", "readers", "new":
@@ -296,8 +308,10 @@ def check_secrets(lab, token, report):
     for engine in report["secrets"]:
         for use in engine.get("uses", ()):
             if "*" not in use["path"] and "+" not in use["path"] and not use["conditions"]:
-                method = "GET" if "creds/" in use["path"] or "export" in use["path"] else "POST"
-                data = dict(cases.BODIES.get(engine["type"], {}))
+                once = use["path"].startswith("ssh/creds/")
+                reads = not once and re.search("creds/|export", use["path"])
+                method = "GET" if reads else "POST"
+                data = dict(cases.BODIES.get("otp" if once else engine["type"], {}))
                 if "decrypt" in use["path"]:
                     path = use["path"].replace("decrypt", "encrypt")
                     text = lab.good("POST", path, {"plaintext": "aGk="})["data"]["ciphertext"]
@@ -310,6 +324,7 @@ def check_secrets(lab, token, report):
     # The other way round: whatever works has to be in the report.
     everything_there = {
         "database/creds/payments-ro": None, "database/creds/admin": None,
+        "database/static-creds/report": None, "ssh/creds/once": cases.BODIES["otp"],
         "pki/issue/web": cases.BODIES["pki"], "pki/sign/web": cases.BODIES["pki"],
         "ssh/sign/ops": cases.BODIES["ssh"], "transit/decrypt/payments": {}, "transit/decrypt/orders": {},
         "transit/sign/release": cases.BODIES["transit"], "transit/export/signing-key/release": None,
@@ -419,7 +434,7 @@ def try_case(binary, base, number, case, facts):
                 fine = operation in ("read", "list") or path in (
                     "sys/capabilities-self", "sys/wrapping/lookup",
                 )  # fmt: skip
-                value = r"/creds/|secret-id|kv/data/|export|/issue/" + ("" if operation == "list" else "|legacy/")
+                value = r"creds/|kv/subkeys/|secret-id|kv/data/|export|/issue/" + ("" if operation == "list" else "|legacy/")
                 if not fine or re.search(value, path):
                     bad(f"it sent {operation} {path}")
         if case.fails:
@@ -541,6 +556,9 @@ def compare_rules(lab, seed, rounds=60):
                 wrong += 1
                 print(f"WRONG rule {text}: {rule.caps}, the server shows {other and other.caps}")
     print(f"compared {compared} rights, {wrong} wrong, {unsure} marked as unsure")
+    if unsure > compared / 100:
+        wrong += 1
+        print("WRONG far too many of them are unsure")
     return wrong
 
 
@@ -576,7 +594,7 @@ def main():
     if not chosen:
         sys.exit("none of these cases is for this server")
     if wanted:
-        print("only some cases, and no comparison of the rights")
+        print("=== only some cases, and no comparison of the rights")
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         jobs = [
             pool.submit(try_case, binary, base, number, case, facts)

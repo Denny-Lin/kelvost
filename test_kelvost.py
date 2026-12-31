@@ -445,6 +445,110 @@ class Reviewed(unittest.TestCase):
         self.assertEqual(told, {"kv/data/new": False, "kv/metadata/*": True})
 
 
+class Default(unittest.TestCase):
+    """The server adds the policy default to most new tokens."""
+
+    WIDE = rule("sys/policies/*", "create", "read", "update", "delete", "list")
+
+    def answer(self, text, reads=None):
+        policies = {"ci": text, "default": SEE, "policy-admin": self.WIDE}
+        return kelvost.examine(Fake(policies, ["ci", "default"], reads))["full_control"]
+
+    def test_a_new_token(self):
+        text = 'allowed_parameters = { "policies" = [] %s }'
+        found = self.answer(rule("auth/token/create", "update", "sudo", more=text % ""))
+        self.assertEqual(found["answer"], "not certain")
+        more = text % '"no_default_policy" = []'
+        found = self.answer(rule("auth/token/create", "update", "sudo", more=more))
+        self.assertEqual(found["answer"], "yes")
+        self.assertIn("no_default_policy set", found["steps"][0]["text"])
+
+    def test_a_token_role(self):
+        reads = {"auth/token/roles/ops": {"allowed_policies": ["policy-admin"], "orphan": True}}
+        see = rule("auth/token/roles/*", "read")
+        for more, wanted in ("", "yes"), ('allowed_parameters = { "policies" = [] }', "not certain"):
+            text = rule("auth/token/create/ops", "update", more=more) + see
+            self.assertEqual(self.answer(text, reads)["answer"], wanted)
+        reads["auth/token/roles/ops"]["disallowed_policies"] = ["default"]
+        self.assertEqual(self.answer(text, reads)["answer"], "yes")
+
+    def test_a_new_user(self):
+        see = rule("auth/userpass/users", "list") + rule("identity/mfa/login-enforcement", "list")
+        for more, wanted in (
+            ("", "yes"),
+            ('allowed_parameters = { "password" = [] "token_policies" = [] }', "not certain"),
+        ):
+            text = rule("auth/userpass/users/*", "create", "read", "update", more=more) + see
+            self.assertEqual(self.answer(text)["answer"], wanted)
+
+
+class Fourth(unittest.TestCase):
+    def test_a_child_has_only_policies_of_the_token_itself(self):
+        text = (
+            rule("identity/entity/id/*", "read", "update") + rule("auth/token/create", "update") + SEE
+        )
+        wide = rule("sys/policies/*", "create", "read", "update", "delete", "list")
+        server = Fake({"mine": text, "wide": wide}, ["mine"], {"identity/entity/id/e1": {"name": "bob"}})
+        server.me["entity_id"] = "e1"
+        self.assertEqual(kelvost.examine(server)["full_control"]["answer"], "not certain")
+
+    def test_a_group_that_is_there_already(self):
+        path = "identity/group/name/ldap"
+        for caps, steps in (("read", "update"), False), (("update",), True):
+            reads = {path: {"name": "ldap", "type": "external", "policies": []}}
+            server = Fake({"mine": rule(path, *caps) + SEE, "admin": ADMIN}, ["mine"], reads)
+            server.me["entity_id"] = "e1"
+            found = kelvost.examine(server)["full_control"]
+            self.assertEqual(found["answer"], "not certain")
+            self.assertEqual(bool(found["steps"]), steps)
+
+    def test_a_plus_and_a_name_that_is_not_known(self):
+        text = rule("sys/policies/acl/mine", "read") + rule("kv/+/{{identity.entity.name}}/*", "read")
+        for more in {"version": "2.2.2"}, {"version": "2.7.4", "plugin": "bao"}:
+            server = Fake({"mine": text}, ["mine"], **more)
+            server.whole = kelvost.rights_of(text, {"identity.entity.name": "bob"})[0]
+            server.me["entity_id"] = "e1"
+            result = kelvost.examine(server)
+            if "plugin" in more:
+                self.assertFalse(result["sees_all_rules"])
+            else:
+                self.assertEqual(result["secrets"][0]["rules"][0]["path"], "kv/+/bob/*")
+
+    def test_a_secret_that_somebody_has_to_approve(self):
+        text = (
+            'path "kv/data/*" { capabilities = ["read"]\n control_group = { factor "ops" { identity '
+            '{ group_names = ["ops"] approvals = 1 } } } }\n'
+        )
+        text += rule("kv/metadata/*", "list") + rule("sys/policies/acl/mine", "read")
+        result = ask(text, lists={"kv/metadata/": ["a"]}, version="2.7.4", plugin="bao")
+        wanted = [{"name": "a", "can": ["read (if somebody else approves it)"]}]
+        self.assertEqual(result["secrets"][0]["keys"], wanted)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            kelvost.show(result)
+        self.assertIn("read (if somebody else approves it) 1: a", out.getvalue())
+
+    def test_no_list_of_engines(self):
+        server = Fake({"mine": SEE}, ["mine"])
+        ask_ = server.ask
+        server.ask = lambda method, path, body=None: (
+            (403, None) if path == "sys/internal/ui/mounts" else ask_(method, path, body)
+        )
+        self.assertEqual(kelvost.examine(server)["full_control"]["answer"], "not certain")
+
+    def test_it_stops_when_it_takes_too_long(self):
+        old, kelvost.MOST_SECONDS = kelvost.MOST_SECONDS, -1
+        self.addCleanup(setattr, kelvost, "MOST_SECONDS", old)
+        result = ask(rule("auth/token/create", "update", "sudo") + SEE)
+        self.assertEqual(result["full_control"]["answer"], "not certain")
+        self.assertTrue(result["stopped_early"])
+
+    def test_addresses_that_cannot_be(self):
+        for address in "https://" + "a" * 70 + ".test", "https://a..b", "http://[bad/":
+            with self.assertRaises(kelvost.Failure):
+                kelvost.Server(address, "token")
+
+
 class Care(unittest.TestCase):
     def test_a_wrapping_token_is_left_alone(self):
         server = Fake({"mine": SEE}, ["mine"])

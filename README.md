@@ -68,6 +68,10 @@ kelvost https://vault.example.com:8200
 
 It asks for the token, or takes it from `VAULT_TOKEN` or `BAO_TOKEN`.
 
+`kelvost` changes nothing, but the steps that it reports do. A new password locks out the real user, and
+a changed policy counts for everybody who has it. Agree on such steps first, save the old policy, and put
+it back afterwards.
+
 ## Documentation
 
 - [Usage](https://github.com/Denny-Lin/kelvost/blob/main/docs/usage.md): all options, how to read the answer, and the JSON output

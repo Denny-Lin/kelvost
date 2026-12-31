@@ -12,6 +12,7 @@ BODIES = {
     "pki": {"common_name": "app.example.com", "ttl": "1h"},
     "ssh": {"public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJx1p2lJ0cWJ0ZyV8wF7V9T3aV7b0g2b0n5c0oQ2c1dE"},
     "transit": {"input": "aGk="},
+    "otp": {"ip": "127.0.0.1"},
 }  # fmt: skip
 
 
@@ -100,6 +101,12 @@ def fill(lab):
     lab.good("POST", "pki/root/generate/internal", {"common_name": "lab", "ttl": "24h"})
     lab.good("POST", "pki/roles/web", {"allowed_domains": "example.com", "allow_subdomains": True})
     lab.good("POST", "ssh/config/ca", {"generate_signing_key": True})
+    lab.good("POST", "ssh/roles/once", {
+        "key_type": "otp", "default_user": "ops", "cidr_list": "127.0.0.0/8",
+    })  # fmt: skip
+    lab.good("POST", "database/static-roles/report", {
+        "db_name": "shop", "username": "report", "rotation_period": "24h",
+    })  # fmt: skip
     lab.good("POST", "ssh/roles/ops", {"key_type": "ca", "allow_user_certificates": True,
                                        "allowed_users": "*", "default_user": "ops"})  # fmt: skip
     for user, policies in {
@@ -316,6 +323,25 @@ def slashed_policy(lab):
     lab.good("POST", "auth/token/roles/slashed", {"allowed_policies": ["slashed"], "orphan": True})
 
 
+def changer(lab):
+    """A policy that may change only itself."""
+    text = rule("sys/policies/acl/changer", "update")
+    lab.good("PUT", "sys/policies/acl/changer", {"policy": text})
+
+
+def outside_group(lab):
+    """A group that belongs to a central directory."""
+    lab.good("POST", "identity/group", {"name": "directory", "type": "external"})
+
+
+def wide_default(lab):
+    """Everybody may read the policies, which counts before a wider rule."""
+    old = lab.good("GET", "sys/policies/acl/default")["data"]["policy"]
+    lab.good("PUT", "sys/policies/acl/default", {"policy": old + SEE})
+    text = rule("sys/policies/*", "create", "read", "update", "delete", "list")
+    lab.good("PUT", "sys/policies/acl/policy-admin", {"policy": text})
+
+
 def glob_role(lab):
     lab.good("POST", "auth/token/roles/globs", {"allowed_policies_glob": ["team-*"], "orphan": True})
 
@@ -485,7 +511,29 @@ ALL = [
          + rule("auth/token/roles", "list") + rule("sys/policies/acl/slashed", "read")
          + rule("sys/policies/acl/default", "read") + rule("sys/policies/acl/end-slash", "read"),
          want="not certain", blind="same"),
+    Case("default-added", "the default policy takes away what the new token should do",
+         text=rule("auth/token/create", "update", "sudo",
+                   more='allowed_parameters = { "policies" = [["policy-admin"]] }') + SEE,
+         setup=wide_default, want="not certain", blind="same"),
+    Case("default-avoided", "but it may ask for a token without it",
+         text=rule("auth/token/create", "update", "sudo",
+                   more='allowed_parameters = { "policies" = [["policy-admin"]], "*" = [] }') + SEE,
+         setup=wide_default, want="yes", blind="same"),
+    Case("default-in-user", "the same for a new user",
+         text=rule("auth/userpass/users/*", "create", "update", more='allowed_parameters = '
+                   '{ "token_policies" = [["policy-admin"]], "*" = [] }')
+         + rule("auth/userpass/users", "list") + SEE + SEE_MFA,
+         setup=wide_default, want="yes", blind="same"),
     # Identity
+    Case("entity-subset", "a policy of the entity does not count for a child token", login="carol",
+         text=rule("identity/entity/name/carol", "update",
+                   more='allowed_parameters = { "policies" = [["changer"]] }')
+         + rule("auth/token/create", "update") + rule("sys/policies/acl", "list")
+         + rule("sys/policies/acl/+", "read") + rule("sys/policies/acl/changer", "deny"),
+         setup=changer, want="not certain", blind="same"),
+    Case("outside-group", "it may write a group, but that one belongs to a directory", login="carol",
+         text=rule("identity/group/name/directory", "update") + SEE, setup=outside_group,
+         want="not certain", blind="same", works="POST identity/group/name/directory: 400"),
     Case("entity-by-name", "a user who may write its entity by name", login="carol",
          text=rule("identity/entity/name/carol", "update") + SEE, want="yes", blind="same"),
     Case("group-by-name", "a user who may write a group by name", login="carol",
@@ -594,6 +642,9 @@ ALL = [
     Case("creator", "it may only write secrets that are not there yet",
          text=rule("kv/metadata/*", "list") + rule("kv/data/*", "create")
          + rule("legacy/*", "list", "create") + SEE, blind="same"),
+    Case("plus-and-name", "a rule with a + and the name of the user", login="bob",
+         text=rule("kv/+/{{identity.entity.name}}/*", "read", "list")
+         + rule("sys/policies/acl/plus-and-name", "read") + rule("sys/policies/acl/default", "read")),
     # Special tokens
     Case("no-default", "a token that cannot see anything about itself", policies=["orders"],
          no_default_policy=True, want="not certain", options=["--spend-uses"]),

@@ -37,9 +37,12 @@ before; then it says with which.
 engines these are the names of the secrets, never their values. If the token may not list
 everything, or if a rule allows more than the names tell, the rules stand there too.
 
+**The steps change the server**, although `kelvost` itself does not. A new password locks out the real
+user, and a changed policy counts for everybody who has it. Agree on such steps first, save the old
+policy, and put it back afterwards.
+
 The program ends with 0 if it could give an answer, whatever the answer is, with 1 if not (also if the
-address cannot be used), with 2 if the options are wrong, and with 130
-after Ctrl+C.
+address cannot be used), with 2 if the options are wrong, and with 130 after Ctrl+C.
 
 `kelvost` connects directly and does not use the proxy from `HTTPS_PROXY`.
 
@@ -55,7 +58,7 @@ after Ctrl+C.
 | `full_control.reasons` | why it is not certain, if there are no steps |
 | `secrets` | the engines, with `keys` or `uses`, and the `rules` of the token there |
 | `sees_all_rules` | whether the token can see all of its own rules |
-| `stopped_early` | whether it stopped because there was too much to read or the token ran out of uses, so that the result is not complete |
+| `stopped_early` | whether it stopped because there was too much to look at or the token ran out of uses, so that the result is not complete |
 | `errors`, `notes` | paths that the server answered with an error, and policies that `kelvost` does not understand |
 | `lists_may_be_short` | whether the server may have left names out, see [ways.md](ways.md#what-it-does-not-tell-you) |
 | `requests` | how many requests were sent |

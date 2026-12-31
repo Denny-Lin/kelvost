@@ -25,6 +25,9 @@ Policies, users and AppRoles always have names in lower case. Vault before 2.1.2
 it to lower case. There, a name in upper case can escape from a rule that forbids it. `kelvost` tries
 this and names it as a condition.
 
+The server adds the policy `default` to most new tokens, and its rules can take away what another policy
+gives. If that matters, the step says that the token has to be made without it.
+
 `create` on a policy is not enough, because the server never asks for it there.
 
 ## What it sends
@@ -51,7 +54,7 @@ Be aware of this:
   `kelvost` does not hide.
 - A run can send many requests, about one for each policy and folder that the token can
   see, two or three for each user and role, and one for every 100 names of secrets.
-  It stops after 2000 lists, 2000 reads and 5000 names of secrets, and says so.
+  It stops after 2000 lists, 2000 reads, 5000 names of secrets or two minutes of computing, and says so.
 - Almost every request costs a use of a token with limited uses. `kelvost` stops with such a token unless
   you add `--spend-uses`, but it takes one use to find out. A token with a single use is gone then.
 - For a normal token, the server notes in the audit log that it is no wrapping token.

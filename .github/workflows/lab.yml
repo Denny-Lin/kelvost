@@ -58,6 +58,7 @@ jobs:
         run: |
           sudo systemctl start postgresql
           sudo -u postgres psql -qc "CREATE ROLE vaultadmin SUPERUSER LOGIN PASSWORD 'labpassword'"
+          sudo -u postgres psql -qc "CREATE ROLE report LOGIN PASSWORD 'old'"
       - name: Try everything
         env:
           PART: ${{ matrix.part }}
