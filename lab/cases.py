@@ -747,7 +747,8 @@ ALL = [
          text=rule("auth/userpass/users/+", "create", "read",
                    more='allowed_parameters = { "password" = [], "token_policies" = [] }')
          + rule("auth/userpass/users", "list")
-         + rule("sys/policies/acl/batch-new", "update", "read") + SEE + SEE_MFA,
+         + rule("sys/policies/acl/batch-new", "update", "read")  # and none of those of an admin
+         + rule("sys/policies/acl/default", "read") + rule("sys/policies/acl/batch-logins", "read") + SEE_MFA,
          setup=batch_logins, want="not certain", blind="same", works="no full control"),
     Case("needs-a-note", "a secret that can only be read with another parameter",
          text=rule("kv/data/payments/stripe", "read", more='required_parameters = ["note"]')
