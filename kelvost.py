@@ -582,7 +582,9 @@ class Rights:
         # From 2.2.2 on, Vault takes an exact rule with or without a slash at the end for the other.
         twin = self.rules.get(path[:-1] if path.endswith("/") else path + "/")
         if twin and path not in self.rules and not path.endswith("*"):
-            return (found if found and not found.denies else twin), False
+            if found is None or found.denies:
+                return twin, False
+            return (Rule(found.caps | twin.caps) if twin.caps - found.caps else found), False
         if found is None or found.denies:
             return found, True
         # Newer versions also let a deny count for other upper and lower case, and with or
@@ -594,6 +596,11 @@ class Rights:
                 if not rule_matches(pattern, path):
                     return found, False
         return found, not any(rule_matches(pattern, path) for pattern in self.vague)
+
+
+@functools.lru_cache(maxsize=64)
+def in_lower_case(names):
+    return frozenset(map(str.lower, names))
 
 
 def rule_matches(pattern, path):
@@ -1090,7 +1097,7 @@ class Search:
         """Whether something is there: True, False or None."""
         names, all_of_them = listed
         name = path.rpartition("/")[2]
-        if name.lower() in {other.lower() for other in names}:
+        if name.lower() in in_lower_case(tuple(names)):
             return True
         if all_of_them:
             return False
@@ -1574,7 +1581,8 @@ class Search:
                 conditions += found[1]
                 break
         else:
-            if not does and not conditions:  # it can neither make a secret ID nor find out the role ID
+            # It can neither make a secret ID nor find out the role ID.
+            if not does and not conditions and self.me["login"] != (mount, role):
                 return
             if not self.maybe:
                 self.waiting = True
@@ -1626,6 +1634,7 @@ class Search:
                 return found
             if not self.waiting:
                 break
+        self.maybe = True
         if len(self.holders) > 1 and self.round(self.holders) is not None:
             self.doubt("it can get several tokens that together have the rights for a way")
         self.look_for_doubts()
@@ -2034,8 +2043,11 @@ def told(mount, kind, version, entry, pattern, rule):
         return True
     rest = pattern[len(mount) :]
     if kind == "kv":
-        if not entry["all_names"] or "create" in caps and rest.endswith(("*", "+")):
+        if not entry["all_names"]:
             return False
+        name = rest.partition("/")[2] if version == 2 else rest
+        if "create" in caps and name not in [key["name"] for key in entry["keys"]]:
+            return False  # it can add a name
         return version != 2 or any(
             rest.startswith(folder) and caps <= {"create", *some, "read"} | data_rights(folder)
             for _, folder, some in KEY_USES
@@ -2043,7 +2055,11 @@ def told(mount, kind, version, entry, pattern, rule):
     for use in USES.get(kind, ()):
         before, after = use.path.split("{}")
         if rest.startswith(before) and rest.endswith(after) and caps - {"create"} == {use.cap}:
-            return any(use.text == one["can"] for one in entry["uses"])
+            return any(
+                use.text == one["can"]
+                and (pattern == one["path"] or rule_matches(pattern, one["path"]))
+                for one in entry["uses"]
+            )
     folders = {use.names for use in USES.get(kind, ())}
     return caps == {"read"} and rest.split("/")[0] in folders  # only settings
 
@@ -2056,6 +2072,11 @@ def kv_reach(search, mount, version):
     """The names in a key-value engine and what the token can do with each of them."""
     lists = mount + ("metadata/" if version == 2 else "")
     starts = [""] if search.own.rights.root or not search.own.rights.complete else []
+    # The server also takes a rule without the slash for the folder at the top.
+    starts += [
+        "" for pattern, rule in search.own.rights.rules.items()
+        if "list" in rule.caps and rule_matches(pattern, lists[:-1])
+    ]  # fmt: skip
     for pattern, rule in search.own.rights.rules.items():
         if "list" in rule.caps:
             path = meet(tokens(pattern), tokens(lists + "*"), "")

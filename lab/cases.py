@@ -148,14 +148,14 @@ class Case:
 
     def __init__(self, name, about, text="", want="no", login=None, works=True, taken=False,
                  blind="not certain", policies=(), setup=None, options=(), fails=None,
-                 extra=(), indirect=False, old_word=False, bao=False,
+                 extra=(), indirect=False, old_word=False, bao=False, approle=None,
                  **data):  # fmt: skip
         self.name, self.about, self.text, self.wanted = name, about, text, want
         self.login, self.works, self.taken, self.blind = login, works, taken, blind
         self.policies, self.setup, self.options = list(policies), setup, options
         self.fails, self.data, self.extra = fails, data, dict(extra)
         self.indirect, self.old_word = indirect, old_word
-        self.bao = bao  # only for OpenBao
+        self.bao, self.approle = bao, approle  # only for OpenBao, and the role to log in with
 
     def renames(self, facts):
         return facts["bao"] and facts["version"] >= (2, 7, 4)
@@ -164,6 +164,8 @@ class Case:
         """True, or how the way has to fail."""
         if self.wanted == "renames" and self.renames(facts):
             return "POST auth/userpass/users/new: 403"
+        if self.name == "end-slash" and not (not facts["bao"] and facts["version"] >= (2, 2, 2)):
+            return "sys/policies/acl/slashed: 403"  # older versions and OpenBao tell the paths apart
         return self.works
 
     def want(self, facts):
@@ -195,6 +197,9 @@ class Case:
         else:
             data = {"policies": [*([self.name] if self.text else []), *self.policies], **self.data}
             answer = lab.good("POST", "auth/token/create", data)
+        if self.approle:  # a token from the login of an application
+            data = lab.good("GET", f"auth/approle/role/{self.approle}/role-id")["data"]
+            answer = lab.good("POST", "auth/approle/login", {"role_id": data["role_id"]})
         return answer["auth"]["client_token"]
 
 
@@ -286,6 +291,28 @@ def hidden_role(lab):
         "token_bound_cidrs": ["127.0.0.0/8"],
     })  # fmt: skip
     lab.good("GET", "auth/approle/role/ci")
+
+
+def own_role(lab):
+    """An AppRole that takes no secret ID and gives the policy of the case."""
+    lab.good("POST", "auth/approle/role/own", {
+        "token_policies": ["own-role"], "bind_secret_id": False, "token_bound_cidrs": ["127.0.0.0/8"],
+    })  # fmt: skip
+    lab.good("GET", "auth/approle/role/own")
+
+
+def batch_role(lab):
+    """A role for batch tokens, whose policy may change the role itself."""
+    lab.good("PUT", "sys/policies/acl/role-writer", {"policy": rule("auth/token/roles/batch", "update")})
+    lab.good("POST", "auth/token/roles/batch", {
+        "allowed_policies": ["role-writer"], "orphan": True, "token_type": "batch", "renewable": False,
+    })  # fmt: skip
+
+
+def slashed_policy(lab):
+    lab.good("PUT", "sys/policies/acl/slashed", {
+        "policy": rule("sys/policies/acl/*", "read") + rule("sys/policies/acl/slashed/", "update"),
+    })  # fmt: skip
 
 
 def glob_role(lab):
@@ -449,6 +476,13 @@ ALL = [
          text=rule("sys/policies/acl/expired-deny", "read", "update")
          + rule("sys/policies/acl/expired-deny", "deny", more='expiration = "2020-01-01T00:00:00Z"')
          + rule("sys/policies/acl/default", "read"), want="yes", blind="same"),
+    Case("batch-role", "a batch token that may write the role it comes from", setup=batch_role,
+         text=rule("auth/token/create/batch", "update") + rule("auth/token/roles/batch", "read")
+         + rule("auth/token/roles", "list") + SEE, want="not certain", blind="same", taken=True),
+    Case("end-slash", "a rule with a slash at the end next to a wide one", setup=slashed_policy,
+         text=rule("auth/token/create", "update", "sudo") + rule("sys/policies/acl/slashed", "read")
+         + rule("sys/policies/acl/default", "read") + rule("sys/policies/acl/end-slash", "read"),
+         want="not certain", blind="same"),
     # Identity
     Case("entity-by-name", "a user who may write its entity by name", login="carol",
          text=rule("identity/entity/name/carol", "update") + SEE, want="yes", blind="same"),
@@ -511,6 +545,9 @@ ALL = [
     Case("hidden-role", "it may read the role ID of an AppRole that takes nothing else",
          text=rule("auth/approle/role", "list") + rule("auth/approle/role/ci/role-id", "read") + SEE,
          setup=hidden_role, want="not certain", blind="same", taken=True),
+    Case("own-role", "it may change the policies of its own AppRole", setup=own_role, approle="own",
+         text=rule("auth/approle/role/own/policies", "update") + rule("auth/approle/role/own", "read")
+         + SEE + SEE_MFA, want="not certain", blind="same"),
     Case("upper-role", "it may log in with all AppRoles but that of the platform team",
          text=rule("auth/approle/role", "list") + rule("auth/approle/role/+", "read")
          + rule("auth/approle/role/+/role-id", "read") + rule("auth/approle/role/+/secret-id", "update")

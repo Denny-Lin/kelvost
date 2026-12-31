@@ -406,6 +406,44 @@ class Reviewed(unittest.TestCase):
         engine = ask(text, lists={"kv/metadata/": ["a"]})["secrets"][0]
         self.assertEqual(engine["keys"][0]["can"], [])
 
+    def test_a_batch_token_that_may_write_a_role(self):
+        text = rule("auth/token/create/ci", "update") + rule("auth/token/roles/ci", "read")
+        text += rule("auth/token/roles", "list") + SEE
+        role = {"allowed_policies": ["roles"], "orphan": True, "token_type": "batch"}
+        policies = {"mine": text, "roles": rule("auth/token/roles/ci", "update"), "admin": ADMIN}
+        server = Fake(
+            policies, ["mine"], {"auth/token/roles/ci": role}, {"auth/token/roles": ["ci"]}
+        )
+        self.assertEqual(kelvost.examine(server)["full_control"]["answer"], "not certain")
+
+    def test_its_own_role_without_a_secret_id(self):
+        text = rule("auth/approle/role/ci/policies", "update") + rule("auth/approle/role/ci", "read")
+        role = {"bind_secret_id": False, "token_policies": ["mine"]}
+        server = Fake({"mine": text + SEE, "admin": ADMIN}, ["mine"], {"auth/approle/role/ci": role})
+        server.me.update(path="auth/approle/login", meta={"role_name": "ci"})
+        result = kelvost.examine(server)["full_control"]
+        self.assertEqual(result["answer"], "not certain")
+        self.assertIn("it knows the role ID of ci", result["steps"][0]["conditions"])
+
+    def test_a_slash_at_the_end_counts_before_a_pattern(self):
+        policies = {
+            "mine": rule("auth/token/create", "update", "sudo") + SEE,
+            "x": rule("sys/policies/acl/*", "read") + rule("sys/policies/acl/x/", "update"),
+        }
+        result = kelvost.examine(Fake(policies, ["mine"]))["full_control"]
+        self.assertEqual(result["answer"], "not certain")
+
+    def test_a_list_rule_without_the_slash(self):
+        text = rule("kv/metadata", "list") + rule("kv/data/*", "read")
+        server = Fake({"mine": text}, ["mine"], lists={"kv/metadata/": ["a"]})
+        self.assertEqual(kelvost.examine(server)["secrets"][0]["keys"], [{"name": "a", "can": ["read"]}])
+
+    def test_a_right_on_a_name_that_is_not_there(self):
+        text = rule("kv/metadata/*", "list") + rule("kv/data/new", "create")
+        engine = ask(text, lists={"kv/metadata/": ["a"]})["secrets"][0]
+        told = {one["path"]: one["told"] for one in engine["rules"]}
+        self.assertEqual(told, {"kv/data/new": False, "kv/metadata/*": True})
+
 
 class Care(unittest.TestCase):
     def test_a_wrapping_token_is_left_alone(self):
