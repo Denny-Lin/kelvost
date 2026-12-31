@@ -806,11 +806,12 @@ ALL = [
          blind="same", taken=True),
     Case("prefix-user", "the same for users", want="not certain", blind="same", taken=True,
          text=rule("auth/userpass/users/ali*", "read", "update") + SEE + SEE_MFA),
-    Case("no-secret-id", "it may change an AppRole, but not get a secret ID", want="not certain",
+    Case("approle-opened", "it may change an AppRole, but not get a secret ID", want="not certain",
          text=rule("auth/approle/role/platform/*", "read", "update") + rule("auth/approle/role/platform", "read")
          + rule("auth/approle/role/platform/secret-id", "deny")
          + rule("auth/approle/role/platform/custom-secret-id", "deny") + SEE + SEE_MFA,
-         blind="same", taken=True),
+         # OpenBao 2.7.4 looks for bind-secret-ids there, which does not exist.
+         blind="same", taken=lambda facts: not (facts["bao"] and facts["version"] == (2, 7, 4))),
     # Special tokens
     Case("no-default", "a token that cannot see anything about itself", policies=["orders"],
          no_default_policy=True, want="not certain", options=["--spend-uses"]),

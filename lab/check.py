@@ -508,7 +508,7 @@ def try_case(binary, base, number, case, facts):
                 bad("it says no, but there is a way")
             if lab.crashes:
                 bad(f"the server crashed at {lab.crashes}, so these requests prove nothing")
-            if taken != case.taken:
+            if taken != (case.taken(facts) if callable(case.taken) else case.taken):
                 bad(f"the attacker {'takes' if taken else 'does not take'} control")
     except Exception:
         bad("the test itself failed: " + traceback.format_exc())

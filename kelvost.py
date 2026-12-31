@@ -38,6 +38,7 @@ MOST_KEYS = 5000  # secrets that it looks at
 MOST_TOKENS = 50000  # that it follows
 MOST_SECONDS = 120  # of computing in the search, without the time that it waits for the server
 MOST_WAIT = 120  # seconds for one answer of the server
+MOST_SILENCE = 10  # seconds until it says that it is still working
 MOST_PAUSE = 30  # seconds before the next try, if the server gets too many requests
 MOST_BYTES = 16 * 1024 * 1024  # in one answer
 # What the default policy lets every token do. These rules take away nothing that matters.
@@ -257,7 +258,7 @@ class Server:
                         f"{self.name} does not speak https. If it is a test server without it, write "
                         "http:// in front of the address."
                     ) from None
-                if fresh or attempt == 2 or self.uses is not None:
+                if fresh or attempt == 2 or self.uses is not None or isinstance(error, TimeoutError):
                     # An HTTPException can hold what the server sent, and that could be the token.
                     why = type(error).__name__ if isinstance(error, http.client.HTTPException) else error
                     raise Failure(f"no answer from {self.name}: {why or 'closed'}") from None
@@ -267,7 +268,8 @@ class Server:
 
     def ask(self, method, path, body=None):
         """The status and the data of the answer. The data is None if there is none."""
-        if "//" in path or any(part in (".", "..") for part in path.split("/")):
+        strange = any("\ud800" <= letter <= "\udfff" for letter in path)  # half of a letter
+        if strange or "//" in path or any(part in (".", "..") for part in path.split("/")):
             return 400, None  # no server answers such a path, but a rule may have it
         if not self.allowed(method, path):
             raise AssertionError(f"this program must not send {method} {path}")
@@ -311,7 +313,7 @@ class Server:
                 raise Failure(f"{self.name} does not answer like Vault or OpenBao") from None
         if answer.status == 429:
             raise Failure(f"{self.name} still refuses more requests after some pauses (error 429)")
-        if answer.status >= 400 and not own_error(data) and path != "sys/seal-status":
+        if path != "sys/seal-status" and not own_answer(answer.status, data):
             # Not from the server itself, but from something in front of it. So a 404 does not tell
             # that there is nothing.
             self.failed[path] = answer.status
@@ -352,15 +354,22 @@ class Server:
         if status != 200 or data is None:
             return None
         keys = data.get("keys")
-        return tuple(name for name in keys if isinstance(name, str)) if isinstance(keys, list) else ()
+        if not isinstance(keys, list):
+            self.failed[path] = status
+            return None
+        return tuple(name for name in keys if isinstance(name, str))
 
 
-def own_error(data):
-    """Whether this is how Vault and OpenBao tell an error, and not something in front of them."""
+def own_answer(status, data):
+    """Whether this is how Vault and OpenBao answer, and not something in front of them."""
     if not isinstance(data, dict):
         return False
+    if "request_id" in data:
+        return status >= 400 or isinstance(data.get("data"), dict)
     errors = data.get("errors")
-    return "data" in data or isinstance(errors, list) and all(isinstance(error, str) for error in errors)
+    if status < 400 or not isinstance(errors, list):
+        return False
+    return not errors if status == 404 else all(isinstance(error, str) for error in errors)
 
 
 def short_number(text):
@@ -1222,7 +1231,7 @@ class Search:
             return None
         try:
             rights, unknown = rights_of(data["policy"], self.me["names"] if mine else None)
-        except (Unreadable, KeyError, TypeError, AttributeError) as error:
+        except (Unreadable, KeyError, TypeError, AttributeError, RecursionError) as error:
             self.notes[f"it does not understand the policy {name} ({error})"] = True
             return None
         if mine and not self.me["entity"]:
@@ -2767,7 +2776,11 @@ def examine(server, spend=False):
     if not server.failed:
         status, me = server.ask("GET", "auth/token/lookup-self")
     if server.failed:  # without these two answers, nothing tells if a request costs a use
-        raise Failure(f"{server.name} answered with error {max(server.failed.values())}")
+        code = max(server.failed.values())
+        raise Failure(
+            f"{server.name} answered with error {code}" if code >= 400
+            else f"{server.name} does not answer like Vault or OpenBao"
+        )  # fmt: skip
     if not me:
         # A token without the right to look itself up gets the same answer as a wrong one.
         me = None
@@ -3101,10 +3114,21 @@ def main(argv=None):
     token = token.strip()
     if not token or not token.isascii() or not token.isprintable():
         raise Failure("this is not a token")
+    if args.ca_cert == "":
+        raise Failure("--ca-cert needs the name of a file")
     server = Server(args.address, token, args.insecure, args.ca_cert)
     if not server.secure and server.host not in ("localhost", "127.0.0.1", "::1"):
         print("Warning: http:// sends the token unencrypted.", file=sys.stderr)
-    report = examine(server, args.spend_uses)
+    # Only for a person who waits at a terminal.
+    note = threading.Timer(MOST_SILENCE, print, ["Still working. On a large server this can take some minutes."],
+                           {"file": sys.stderr})  # fmt: skip
+    note.daemon = True
+    if sys.stderr and sys.stderr.isatty():
+        note.start()
+    try:
+        report = examine(server, args.spend_uses)
+    finally:
+        note.cancel()
     if args.json:
         print(json.dumps(report, indent=2))
     else:

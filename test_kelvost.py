@@ -1146,12 +1146,12 @@ class Network(unittest.TestCase):
         return server, asked
 
     def test_a_list_is_a_get(self):
-        server, asked = self.serve([(200, b'{"data": {"keys": ["a"]}}')])
+        server, asked = self.serve([(200, b'{"request_id": "r", "data": {"keys": ["a"]}}')])
         self.assertEqual(server.names("sys/policies/acl"), ("a",))
         self.assertEqual(asked[0][:2], ("GET", "/v1/sys/policies/acl?list=true"))
 
     def test_too_many_requests(self):
-        good = (200, b'{"data": {"policy": "x"}}')
+        good = (200, b'{"request_id": "r", "data": {"policy": "x"}}')
         server, asked = self.serve([(429, b""), (429, b"slow down"), good])
         self.assertEqual(server.read("sys/policies/acl/a"), {"policy": "x"})
         self.assertEqual(len(asked), 3)
@@ -1163,7 +1163,12 @@ class Network(unittest.TestCase):
     def test_an_error_page_of_a_proxy(self):
         """It says nothing about what is on the server, so it must not count as "nothing there"."""
         pages = b"<html>no</html>", b'{"message": "no route"}', b'{"errors": [{"code": 1}]}', b"[]", b""
-        for status, page in [*itertools.product((403, 404, 405, 502, 503), pages), (302, b"")]:
+        cases = [*itertools.product((403, 404, 405, 502, 503), pages), (302, b"")]
+        cases += [
+            (404, b'{"code": 404, "data": null}'), (404, b'{"errors": ["Not Found"]}'),
+            (200, b'{"code": 401, "data": {"url": "/login"}}'), (200, b"{}"), (200, b""),
+        ]  # fmt: skip
+        for status, page in cases:
             server, _ = self.serve([(status, page)])
             self.assertIsNone(server.read("sys/policies/acl/a"))
             self.assertIsNone(server.names("sys/policies/acl"))
@@ -1179,15 +1184,37 @@ class Network(unittest.TestCase):
             kelvost.examine(server)
         self.assertEqual(len(asked), 2)
 
+    def test_a_list_without_names(self):
+        server, _ = self.serve([(200, b'{"request_id": "r", "data": {"url": "/login"}}')])
+        self.assertIsNone(server.names("sys/policies/acl"))
+        self.assertEqual(set(server.failed), {"sys/policies/acl"})
+
+    def test_it_says_that_it_still_works(self):
+        """After some seconds, but only on a terminal."""
+        for terminal in True, False:
+            with unittest.mock.patch.multiple(kelvost, MOST_SILENCE=0.05, show=lambda report: None), (
+                unittest.mock.patch.object(kelvost, "examine", lambda *_: time.sleep(0.3))
+            ), unittest.mock.patch.dict("os.environ", {"VAULT_TOKEN": "t"}), (
+                contextlib.redirect_stderr(io.StringIO())
+            ) as out:  # fmt: skip
+                out.isatty = lambda terminal=terminal: terminal
+                kelvost.main(["http://127.0.0.1:1"])
+            self.assertEqual("Still working" in out.getvalue(), terminal)
+
+    def test_a_policy_with_too_many_brackets(self):
+        deep = 'allowed_parameters = { "a" = ' + "[" * 5000 + "]" * 5000 + " }"
+        report = kelvost.examine(Fake({"mine": SEE, "deep": rule("kv/a", "read", more=deep)}, ["mine"]))
+        self.assertIn(report["full_control"]["answer"], ("no", "not certain"))
+
     def test_a_very_long_number(self):
-        server, _ = self.serve([(200, b'{"data": %s}' % (b"9" * 400000))])
+        server, _ = self.serve([(200, b'{"request_id": "r", "data": %s}' % (b"9" * 400000))])
         with self.assertRaisesRegex(kelvost.Failure, "does not answer like"):
             server.read("sys/policies/acl/a")
 
     def test_limited_uses_and_connections(self):
         """A lost request would cost a use, so none goes over a connection that may be closed."""
         for uses, connections in ((None, 1), (9, 3)):
-            server, asked = self.serve([(200, b'{"data": {}}')])
+            server, asked = self.serve([(200, b'{"request_id": "r", "data": {}}')])
             server.uses = uses
             for name in "abc":
                 server.read("sys/policies/acl/" + name)
