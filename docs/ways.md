@@ -32,7 +32,8 @@ gives. If that matters, the step says that the token has to be made without it.
 
 ## What it sends
 
-Only these requests. `Server.allowed` in `kelvost.py` refuses all others.
+Only these requests. `Server.allowed` in `kelvost.py` refuses all others. `LIST` is sent as `GET` with
+`?list=true`, like the official clients do it.
 
 | Request | For |
 |---|---|
@@ -57,6 +58,8 @@ Be aware of this:
 - It stops after 2000 lists, 2000 reads, 5000 names of secrets or about two minutes of computing in
   the search for full control, and says so. The time that it waits for the server does not count, but no
   single answer may take longer than two minutes.
+- If the server refuses requests because there are too many (error 429), it waits and tries again, up to
+  five times.
 - Almost every request costs a use of a token with limited uses. `kelvost` stops with such a token unless
   you add `--spend-uses`, but it takes one use to find out. A token with a single use is gone then.
 - For a normal token, the server notes in the audit log that it is no wrapping token.

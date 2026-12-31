@@ -28,7 +28,7 @@ def certificate():
         "-addext keyUsage=critical,keyCertSign,cRLSign && "
         "openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout tls.key "
         "-out tls.csr -subj /CN=127.0.0.1 && "
-        "printf 'subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > ext && "
+        "printf 'subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\nauthorityKeyIdentifier=keyid\n' > ext && "
         "openssl x509 -req -in tls.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 "
         "-extfile ext -out tls.pem",
         shell=True, check=True, cwd=WORK, stderr=subprocess.DEVNULL,

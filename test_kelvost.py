@@ -3,9 +3,11 @@
 """Tests without a server. Fake gives the answers of one. The lab folder tries real servers."""
 
 import contextlib
+import http.server
 import io
 import json
 import socket
+import ssl
 import threading
 import time
 import unittest
@@ -868,7 +870,10 @@ class Care(unittest.TestCase):
 
             def serve(listener=listener, late=late):
                 for number in range(2 if late else 3):  # it tries a second time if the link breaks
-                    link, _ = listener.accept()
+                    try:
+                        link, _ = listener.accept()
+                    except OSError:  # the test is over
+                        return
                     with link, contextlib.suppress(OSError):
                         link.recv(5000)
                         link.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n")
@@ -932,6 +937,90 @@ class Care(unittest.TestCase):
         start = time.monotonic()
         self.assertEqual(kelvost.examine(server)["full_control"]["answer"], "no")
         self.assertLess(time.monotonic() - start, 30)
+
+
+
+class Network(unittest.TestCase):
+    """The requests themselves, with a small server on this computer."""
+
+    def serve(self, answers):
+        """A server that gives these answers one after the other, and what it was asked."""
+        asked = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                asked.append((self.command, self.path, self.client_address))
+                status, text = answers[min(len(asked), len(answers)) - 1]
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(text)))
+                if status == 429:
+                    self.send_header("Retry-After", "0")
+                self.end_headers()
+                self.wfile.write(text)
+
+            do_POST = do_GET
+
+            def log_message(self, *_):
+                pass
+
+        web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        web.daemon_threads = True
+        threading.Thread(target=web.serve_forever, daemon=True).start()
+        self.addCleanup(web.server_close)
+        self.addCleanup(web.shutdown)
+        server = kelvost.Server(f"http://127.0.0.1:{web.server_port}", "secret-token")
+        self.addCleanup(lambda: server.link and server.link.close())
+        return server, asked
+
+    def test_a_list_is_a_get(self):
+        server, asked = self.serve([(200, b'{"data": {"keys": ["a"]}}')])
+        self.assertEqual(server.names("sys/policies/acl"), ("a",))
+        self.assertEqual(asked[0][:2], ("GET", "/v1/sys/policies/acl?list=true"))
+
+    def test_too_many_requests(self):
+        good = (200, b'{"data": {"policy": "x"}}')
+        server, asked = self.serve([(429, b""), (429, b"slow down"), good])
+        self.assertEqual(server.read("sys/policies/acl/a"), {"policy": "x"})
+        self.assertEqual(len(asked), 3)
+        server, asked = self.serve([(429, b"")])
+        with self.assertRaisesRegex(kelvost.Failure, "429"):
+            server.read("sys/policies/acl/a")
+        self.assertEqual(len(asked), 6)
+
+    def test_an_error_page_of_a_proxy(self):
+        """It says nothing about what is on the server, so it must not count as "nothing there"."""
+        for status in (403, 404, 405, 502, 503):
+            server, _ = self.serve([(status, b"<html>no</html>")])
+            self.assertIsNone(server.read("sys/policies/acl/a"))
+            self.assertIsNone(server.names("sys/policies/acl"))
+            self.assertEqual(set(server.failed), {"sys/policies/acl/a", "sys/policies/acl"})
+        server, _ = self.serve([(404, b'{"errors": []}')])
+        self.assertIs(server.read("sys/policies/acl/a"), False)
+        self.assertEqual(server.failed, {})
+
+    def test_an_error_page_instead_of_the_first_answers(self):
+        """Nothing tells then if this is a wrapping token, which the next request would use up."""
+        server, asked = self.serve([(200, b'{"sealed": false}'), (502, b"<html>no</html>")])
+        with self.assertRaisesRegex(kelvost.Failure, "error 502"):
+            kelvost.examine(server)
+        self.assertEqual(len(asked), 2)
+
+    def test_limited_uses_and_connections(self):
+        """A lost request would cost a use, so none goes over a connection that may be closed."""
+        for uses, connections in ((None, 1), (9, 3)):
+            server, asked = self.serve([(200, b'{"data": {}}')])
+            server.uses = uses
+            for name in "abc":
+                server.read("sys/policies/acl/" + name)
+            self.assertEqual(len({place for _, _, place in asked}), connections)
+
+    def test_certificates_without_an_optional_field(self):
+        server = kelvost.Server("https://127.0.0.1", "t")
+        self.assertFalse(server.context.verify_flags & ssl.VERIFY_X509_STRICT)
+        self.assertTrue(server.context.check_hostname)
+        self.assertEqual(server.context.verify_mode, ssl.CERT_REQUIRED)
 
 
 if __name__ == "__main__":

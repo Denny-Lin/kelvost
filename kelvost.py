@@ -38,6 +38,7 @@ MOST_KEYS = 5000  # secrets that it looks at
 MOST_TOKENS = 50000  # that it follows
 MOST_SECONDS = 120  # of computing in the search, without the time that it waits for the server
 MOST_WAIT = 120  # seconds for one answer of the server
+MOST_PAUSE = 30  # seconds before the next try, if the server gets too many requests
 MOST_BYTES = 64 * 1024 * 1024  # in one answer
 # What the default policy lets every token do. These rules take away nothing that matters.
 ABOUT_ITSELF = (
@@ -102,6 +103,9 @@ class Server:
                 self.context = ssl.create_default_context(cafile=ca)
             except OSError as error:
                 raise Failure(f"cannot use the certificate file {ca}: {error}") from None
+            # From Python 3.13 on, this refuses the certificates of many internal authorities, which
+            # curl and the clients of the servers accept.
+            self.context.verify_flags &= ~ssl.VERIFY_X509_STRICT
             if insecure:
                 self.context.check_hostname = False
                 self.context.verify_mode = ssl.CERT_NONE
@@ -184,24 +188,12 @@ class Server:
             if kind in ("userpass", "approle"):
                 yield f"auth/{mount}{'users' if kind == 'userpass' else 'role'}/"
 
-    def ask(self, method, path, body=None):
-        """The status and the data of the answer. The data is None if there is none."""
-        if "//" in path or any(part in (".", "..") for part in path.split("/")):
-            return 400, None  # no server answers such a path, but a rule may have it
-        if not self.allowed(method, path):
-            raise AssertionError(f"this program must not send {method} {path}")
-        headers = {"X-Vault-Token": self.token, "X-Vault-Request": "true"}
-        if path in ("sys/seal-status", "sys/wrapping/lookup"):
-            del headers["X-Vault-Token"]
-        elif self.uses is not None:
-            if self.uses < 1:
-                self.cut = True
-                return 0, None
-            self.uses -= 1
-        if body is not None:
-            body = json.dumps(body)
-            headers["Content-Type"] = "application/json"
-        address = self.base + "/v1/" + urllib.parse.quote(path, safe="/")
+    def exchange(self, method, address, body, headers):
+        """Send a request, and give the answer and its text."""
+        if self.uses is not None and self.link:
+            # A request that got no answer cannot be sent again, so each one has its own connection.
+            self.link.close()
+            self.link = None
         for attempt in (1, 2):
             if self.link is None:
                 if self.secure:
@@ -239,7 +231,8 @@ class Server:
                     raise Failure(f"{self.name} sent an answer that is far too long")
                 if answer.length:
                     raise http.client.IncompleteRead(b"")
-                break
+                self.sent += 1
+                return answer, text
             except ssl.SSLCertVerificationError as error:
                 raise Failure(
                     f"the certificate of {self.name} is not trusted: {error.verify_message}\n"
@@ -264,7 +257,34 @@ class Server:
                     raise Failure(f"no answer from {self.name}: {why or 'closed'}") from None
             finally:
                 clock.cancel()
-        self.sent += 1
+        raise AssertionError("not reached")
+
+    def ask(self, method, path, body=None):
+        """The status and the data of the answer. The data is None if there is none."""
+        if "//" in path or any(part in (".", "..") for part in path.split("/")):
+            return 400, None  # no server answers such a path, but a rule may have it
+        if not self.allowed(method, path):
+            raise AssertionError(f"this program must not send {method} {path}")
+        headers = {"X-Vault-Token": self.token, "X-Vault-Request": "true"}
+        if path in ("sys/seal-status", "sys/wrapping/lookup"):
+            del headers["X-Vault-Token"]
+        elif self.uses is not None:
+            if self.uses < 1:
+                self.cut = True
+                return 0, None
+            self.uses -= 1
+        if body is not None:
+            body = json.dumps(body)
+            headers["Content-Type"] = "application/json"
+        address = self.base + "/v1/" + urllib.parse.quote(path, safe="/")
+        if method == "LIST":  # like the clients of the servers, because some proxies refuse this method
+            method, address = "GET", address + "?list=true"
+        for wait in (1, 2, 4, 8, 16, None):
+            answer, text = self.exchange(method, address, body, headers)
+            if answer.status != 429 or wait is None:
+                break
+            asked = answer.getheader("Retry-After", "")
+            time.sleep(min(int(asked), MOST_PAUSE) if re.fullmatch("[0-9]{1,9}", asked) else wait)
         if answer.status in (301, 302, 307, 308):
             try:
                 place = urllib.parse.urlsplit(answer.getheader("Location", ""))
@@ -279,10 +299,19 @@ class Server:
         except (ValueError, RecursionError):
             if not self.secure and b"HTTPS server" in text[:1000]:
                 raise Failure(f"{self.name} speaks https. Write https:// in front of the address.") from None
-            raise Failure(f"{self.name} does not answer like Vault or OpenBao") from None
+            data = None
+            if answer.status < 400 or path == "sys/seal-status":
+                raise Failure(f"{self.name} does not answer like Vault or OpenBao") from None
+        if answer.status == 429:
+            raise Failure(f"{self.name} still refuses more requests after some pauses (error 429)")
+        if answer.status >= 400 and not isinstance(data, dict) and path != "sys/seal-status":
+            # Not from the server itself, but from something in front of it. So a 404 does not tell
+            # that there is nothing.
+            self.failed[path] = answer.status
+            return 0, None
         if answer.status == 503:
             raise Failure(f"{self.name} is sealed or not ready")
-        if answer.status == 429 or (answer.status >= 500 and path == "sys/seal-status"):
+        if answer.status >= 500 and path == "sys/seal-status":
             raise Failure(f"{self.name} answered with error {answer.status}")
         if answer.status >= 500:
             self.failed[path] = answer.status
@@ -1904,6 +1933,7 @@ class Search:
             for way in ways:
                 self.watch_time()
                 for names in self.offers(way):
+                    self.watch_time()
                     useful = bool(way.default and way.avoid) and self.narrows(names - {"default"})
                     # Not which user or role it is, or there would be a token for each of them.
                     rest = (way.default, useful and (way.avoid[0], bool(way.avoid[2])))
@@ -2628,7 +2658,10 @@ def examine(server, spend=False):
             "this is a wrapping token. It can be used only once, to unwrap what it holds, so kelvost "
             "leaves it alone"
         )
-    status, me = server.ask("GET", "auth/token/lookup-self")
+    if not server.failed:
+        status, me = server.ask("GET", "auth/token/lookup-self")
+    if server.failed:  # without these two answers, nothing tells if a request costs a use
+        raise Failure(f"{server.name} answered with error {max(server.failed.values())}")
     if not me:
         # A token without the right to look itself up gets the same answer as a wrong one.
         me = None
