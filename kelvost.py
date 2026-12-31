@@ -2039,7 +2039,7 @@ def leave_out_default(step, avoid):
     key = "no_default_policy" if where == "request" else "token_no_default_policy"
     step.needs = tuple(dict.fromkeys((*step.needs, *needs)))
     step.conditions = tuple(dict.fromkeys((*step.conditions, *conditions)))
-    step.text += f", with {key} set, because the policy default gives less"
+    step.text += f" (with {key} set, because the policy default takes rights away)"
     step.details["no_default"] = where
 
 

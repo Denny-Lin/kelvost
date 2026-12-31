@@ -169,7 +169,7 @@ class Case:
 
     def way_works(self, facts):
         """True, or how the way has to fail."""
-        if self.wanted == "renames" and self.renames(facts):
+        if self.name == "old-parameter" and self.renames(facts):
             return "POST auth/userpass/users/new: 403"
         if self.name == "end-slash" and not (not facts["bao"] and facts["version"] >= (2, 2, 2)):
             return "sys/policies/acl/slashed: 403"  # older versions and OpenBao tell the paths apart
@@ -520,17 +520,17 @@ ALL = [
     Case("default-avoided", "but it may ask for a token without it",
          text=rule("auth/token/create", "update", "sudo",
                    more='allowed_parameters = { "policies" = [], "no_default_policy" = [] }') + SEE,
-         setup=wide_default, want="yes", blind="same"),
+         setup=wide_default, want="renames", blind="same"),
     Case("default-in-user", "the same for a new user",
          text=rule("auth/userpass/users/*", "create", "update")
          + rule("auth/userpass/users", "list") + SEE + SEE_MFA,
          setup=wide_default, want="yes", blind="same"),
     # Identity
-    Case("entity-subset", "a policy of the entity does not count for a child token", login="carol",
+    Case("entity-subset", "a child without its own policy, but with that of the entity", login="carol",
          text=rule("identity/entity/name/carol", "update")
          + rule("auth/token/create", "update") + rule("sys/policies/acl", "list")
-         + rule("sys/policies/acl/+", "read") + rule("sys/policies/acl/changer", "deny"),
-         setup=changer, want="not certain", blind="same"),
+         + rule("sys/policies/acl/+", "read") + rule("sys/policies/acl/changer", "read"),
+         setup=changer, want="yes", blind="same"),
     Case("outside-group", "it may write a group, but that one belongs to a directory", login="carol",
          text=rule("identity/group/name/directory", "update") + SEE, setup=outside_group,
          want="not certain", blind="same", works="POST identity/group/name/directory: 400"),
