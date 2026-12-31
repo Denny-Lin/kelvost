@@ -109,7 +109,7 @@ def execute(lab, steps, token, case):
             do(step["path"], {"member_entity_ids": [entity], **more})
         elif kind == "write_user":
             data = {"password": "pw", step["parameter"]: [policy], **in_entry}
-            do(f"{mount}users/{step['user']}", data)
+            do(need["path"], data)  # the name may be in upper case there
             result = login(step["user"])
         elif kind == "take_user":
             do(f"{mount}users/{step['user']}/policies", {"token_policies": [policy]})

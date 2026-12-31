@@ -178,7 +178,7 @@ class Case:
     def want(self, facts):
         if self.wanted == "upper":  # newer servers compare the rules with the name in lower case
             new = facts["version"] >= ((2, 6, 3) if facts["bao"] else (2, 1, 2))
-            return "no" if new and facts["plus"] else "not certain"
+            return "no" if new and (facts["plus"] or self.blind == "same") else "not certain"
         if self.wanted == "renames":  # newer versions change parameters to their new names
             return "not certain" if self.renames(facts) else "yes"
         if self.wanted == "upper-group":  # there, the rule never fits
@@ -779,7 +779,7 @@ ALL = [
          + rule("auth/userpass/users/alice", "read") + SEE, blind="same"),
     Case("upper-user", "a rule for a user with a name in upper case",
          text=rule("auth/userpass/users/Dave", "create", "update") + rule("auth/userpass/users", "list")
-         + SEE + SEE_MFA, want="upper", works=True),
+         + SEE + SEE_MFA, want="upper", blind="same"),
     Case("star-user", "a rule with a star that is not at the end", blind="same",
          text=rule("auth/userpass/users/*-dev", "create", "update") + rule("auth/userpass/users", "list")
          + rule("auth/token/roles/*-dev", "create", "update") + rule("auth/token/create/*-dev", "update")
