@@ -4,8 +4,11 @@
 
 import contextlib
 import io
+import socket
+import threading
 import time
 import unittest
+import unittest.mock
 
 import kelvost
 
@@ -484,6 +487,19 @@ class Default(unittest.TestCase):
             server = Fake({"ci": text, "default": ""}, ["ci"], reads)
             self.assertEqual(kelvost.examine(server)["full_control"]["answer"], wanted)
 
+    def test_a_role_that_forbids_what_the_token_has(self):
+        """Without a name in the request, it would give all policies of the token, so it refuses."""
+        deny = 'denied_parameters = { "policies" = [] }'
+        text = rule("auth/token/create/ops", "update", more=deny) + rule("auth/token/roles/ops", "read")
+        for denied, steps in ("x", True), ("default", False):
+            role = {"disallowed_policies": [denied], "orphan": True, "token_no_default_policy": True}
+            policies = {
+                "ci": text + SEE, "limit": rule("sys/policies/acl/limit", "deny"),
+                "default": rule("sys/policies/acl/limit", "read"),
+            }  # fmt: skip
+            server = Fake(policies, ["ci", "default"], {"auth/token/roles/ops": role})
+            self.assertEqual(kelvost.examine(server)["other_tokens"], steps)
+
     def test_a_new_user(self):
         see = rule("auth/userpass/users", "list") + rule("identity/mfa/login-enforcement", "list")
         for more, wanted in (
@@ -686,6 +702,20 @@ class Fifth(unittest.TestCase):
         server.me.update(policies=["b", "see"], identity_policies=["a"], entity_id="e1")
         self.assertEqual(kelvost.examine(server)["full_control"]["answer"], "not certain")
 
+    def test_a_policy_that_it_cannot_see_may_forbid_more_tokens(self):
+        policies = {
+            "a": rule("auth/token/create", "deny") + rule("sys/policies/acl/c", "update"),
+            "default": rule("auth/token/create-orphan", "read", more="denied_parameters = { x = [] }")
+            + rule("auth/token/create/ci", "update"),
+            "see": rule("auth/token/roles/ci", "read"), "c": "",
+        }  # fmt: skip
+        reads = {"auth/token/roles/ci": {"allowed_policies": ["c"]}}
+        server = Fake(policies, ["a", "default", "see"], reads)
+        server.me.update(policies=["default", "see"], identity_policies=["a"], entity_id="e1")
+        found = kelvost.examine(server)["full_control"]
+        self.assertEqual(found["answer"], "not certain")
+        self.assertTrue(found["steps"][-1]["conditions"])
+
     def test_it_says_that_other_tokens_may_reach_more(self):
         path = "auth/token/roles/ci"
         policies = {
@@ -724,6 +754,57 @@ class Care(unittest.TestCase):
         server.short = 1
         server.texts = {"mine": policies["mine"], "admin": ADMIN}
         self.assertEqual(kelvost.examine(server)["full_control"]["answer"], "not certain")
+
+    def test_an_added_policy_that_forbids(self):
+        """One own policy is hidden, and the policy that a step adds takes rights away."""
+        policies = {
+            "mine": rule("identity/entity/id/e1", "read", "update") + SEE,
+            "hidden": rule("sys/policies/acl/hidden", "list"),
+            "default": rule("sys/policies/acl/mine", "update") + rule("auth/token/create*", "deny"),
+        }
+        reads = {"identity/entity/id/e1": {"policies": []}}
+        server = Fake(policies, ["mine", "hidden"], reads)
+        server.me.update({"entity_id": "e1", "type": "batch"})
+        self.assertEqual(kelvost.examine(server)["full_control"]["answer"], "not certain")
+
+    def test_many_roles(self):
+        policies = {f"p{i}": rule(f"kv/data/t{i}/*", "read") for i in range(100)}
+        policies["mine"] = rule("auth/approle/role/*", "read", "update") + SEE
+        policies["mine"] += rule("auth/approle/role", "list")
+        reads = {f"auth/approle/role/r{i}": {"token_policies": [f"p{i}"]} for i in range(100)}
+        lists = {"auth/approle/role": [f"r{i}" for i in range(100)]}
+        start = time.monotonic()
+        kelvost.examine(Fake(policies, ["mine"], reads, lists))
+        self.assertLess(time.monotonic() - start, 30)
+
+    def test_a_server_that_never_ends(self):
+        """One that sends without end, and one that sends a little now and then."""
+        for many, wanted in (True, "far too long"), (False, "did not finish"):
+            listener = socket.create_server(("127.0.0.1", 0))
+            self.addCleanup(listener.close)
+
+            def serve(listener=listener, many=many):
+                link, _ = listener.accept()
+                with link, contextlib.suppress(OSError):
+                    link.recv(5000)
+                    link.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                    while True:
+                        link.sendall(b"x" * (100000 if many else 1))
+                        time.sleep(0 if many else 0.05)
+
+            threading.Thread(target=serve, daemon=True).start()
+            server = kelvost.Server(f"http://127.0.0.1:{listener.getsockname()[1]}", "secret")
+            with unittest.mock.patch.multiple(kelvost, MOST_WAIT=1, MOST_BYTES=1000000):
+                with self.assertRaisesRegex(kelvost.Failure, wanted):
+                    server.ask("GET", "sys/seal-status")
+
+    def test_a_folder_that_it_should_be_able_to_list(self):
+        server = Fake({"mine": rule("kv/metadata/*", "list")}, ["mine"], lists={"kv/metadata/": ["a/"]})
+        ask_ = server.ask
+        server.ask = lambda method, path, body=None: (
+            (403, None) if path == "kv/metadata/a/" else ask_(method, path, body)
+        )
+        self.assertEqual(kelvost.examine(server)["errors"], ["kv/metadata/a/"])
 
     def test_many_policies(self):
         more = {

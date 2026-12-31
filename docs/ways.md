@@ -54,7 +54,8 @@ Be aware of this:
   `kelvost` does not hide.
 - A run can send many requests, about one for each policy and folder that the token can
   see, two or three for each user and role, and one for every 100 names of secrets.
-  It stops after 2000 lists, 2000 reads, 5000 names of secrets or two minutes of computing, and says so.
+  It stops after 2000 lists, 2000 reads, 5000 names of secrets or about two minutes of computing, and says so. The time that
+  it waits for the server does not count, but no single answer may take longer than two minutes.
 - Almost every request costs a use of a token with limited uses. `kelvost` stops with such a token unless
   you add `--spend-uses`, but it takes one use to find out. A token with a single use is gone then.
 - For a normal token, the server notes in the audit log that it is no wrapping token.

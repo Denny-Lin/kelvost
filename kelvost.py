@@ -10,6 +10,7 @@ the server and never asks for the value of a secret.
 
 import argparse
 import collections
+import contextlib
 import copy
 import datetime
 import errno
@@ -20,8 +21,10 @@ import itertools
 import json
 import os
 import re
+import socket
 import ssl
 import sys
+import threading
 import time
 import urllib.parse
 
@@ -31,6 +34,8 @@ MOST_LISTS = 2000  # folders and other lists that it asks for in total
 MOST_READS = 2000  # policies, roles and users that it reads in total
 MOST_KEYS = 5000  # secrets that it looks at
 MOST_SECONDS = 120  # of computing, without the time that it waits for the server
+MOST_WAIT = 120  # seconds for one answer of the server
+MOST_BYTES = 64 * 1024 * 1024  # in one answer
 # What the default policy lets every token do. These rules take away nothing that matters.
 ABOUT_ITSELF = (
     "auth/token/lookup-self", "auth/token/renew-self", "auth/token/revoke-self", "sys/capabilities-self",
@@ -49,6 +54,10 @@ GROUPS = "no group that it is in takes these rights away"
 
 class Failure(Exception):
     """Something that ends the program with a message."""
+
+
+class TooLong(Exception):
+    """The search took too much computing."""
 
 
 # ---------------------------------------------------------------- the server
@@ -100,6 +109,7 @@ class Server:
         self.lists = 0
         self.reads = 0
         self.uses = None  # how often the token can still be used, None for no limit
+        self.refused = set()  # folders that it may not list
         self.failed = {}  # paths that the server answered with an error
         self.sure_lists = False  # whether the server never shortens a list without saying so
         # Whether it changes names to lower case before it checks the rules, also those of AppRoles.
@@ -196,10 +206,32 @@ class Server:
                     )
                 else:
                     self.link = http.client.HTTPConnection(self.host, self.port, timeout=60)
+            late = threading.Event()
+
+            line = []
+
+            def stop(line=line, late=late):
+                """A server that sends a little now and then would never run into a timeout."""
+                late.set()
+                for sock in line:
+                    with contextlib.suppress(OSError):
+                        sock.shutdown(socket.SHUT_RDWR)
+
+            clock = threading.Timer(MOST_WAIT, stop)
+            clock.daemon = True
             try:
+                if fresh:
+                    self.link.connect()
+                line.append(self.link.sock)
+                clock.start()
                 self.link.request(method, address, body, headers)
                 answer = self.link.getresponse()
-                text = answer.read()
+                text = answer.read(MOST_BYTES + 1)
+                if late.is_set():
+                    raise TimeoutError
+                if len(text) > MOST_BYTES:
+                    self.link.close()
+                    raise Failure(f"{self.name} sent an answer that is far too long")
                 break
             except ssl.SSLCertVerificationError as error:
                 raise Failure(
@@ -210,6 +242,8 @@ class Server:
             except (OSError, http.client.HTTPException) as error:
                 self.link.close()
                 self.link = None
+                if late.is_set():
+                    raise Failure(f"{self.name} did not finish its answer in {MOST_WAIT} seconds") from None
                 # The server may close a connection that was open for a while. A token with
                 # limited uses may have lost one already.
                 if isinstance(error, ssl.SSLError) and "WRONG_VERSION" in str(error):
@@ -218,11 +252,16 @@ class Server:
                         "http:// in front of the address."
                     ) from None
                 if fresh or attempt == 2 or self.uses is not None:
-                    raise Failure(f"no answer from {self.name}: {error or 'closed'}") from None
+                    # An HTTPException can hold what the server sent, and that could be the token.
+                    why = type(error).__name__ if isinstance(error, http.client.HTTPException) else error
+                    raise Failure(f"no answer from {self.name}: {why or 'closed'}") from None
+            finally:
+                clock.cancel()
         self.sent += 1
         if answer.status in (301, 302, 307, 308):
             try:
-                other = urllib.parse.urlsplit(answer.getheader("Location", "")).netloc
+                place = urllib.parse.urlsplit(answer.getheader("Location", ""))
+                other = place.netloc and f"{place.scheme or 'http'}://{place.netloc}"
             except ValueError:
                 other = "another address"
             if not other:  # the path in another spelling
@@ -231,6 +270,8 @@ class Server:
         try:
             data = json.loads(text) if text else None
         except (ValueError, RecursionError):
+            if not self.secure and b"HTTPS server" in text[:1000]:
+                raise Failure(f"{self.name} speaks https. Write https:// in front of the address.") from None
             raise Failure(f"{self.name} does not answer like Vault or OpenBao") from None
         if answer.status == 503:
             raise Failure(f"{self.name} is sealed or not ready")
@@ -263,6 +304,8 @@ class Server:
         status, data = self.ask("LIST", path)
         if status == 404:
             return ()
+        if status == 403:
+            self.refused.add(path)
         if status != 200 or data is None:
             return None
         keys = data.get("keys")
@@ -587,7 +630,7 @@ class Rights:
             for pattern, rule in self.rules.items()
         )  # fmt: skip
 
-    @functools.lru_cache(maxsize=None)
+    @functools.lru_cache(maxsize=20000)
     def find(self, path):
         """The rule that counts for a path, as the server picks it, and whether that is sure."""
         found = self.rules.get(path) if not path.endswith("*") else None
@@ -894,6 +937,7 @@ class Search:
         self.notes = {}
         self.maybe = False  # whether ways with conditions count in this round
         self.limited = {}  # paths where only limits on parameters stand in the way
+        self.start = None  # when the search began, in seconds of computing
         self.own = None
 
     def doubt(self, text):
@@ -915,6 +959,7 @@ class Search:
 
     def may(self, holder, cap, path, data=None):
         """Whether a token may do something: False, or a tuple of conditions."""
+        self.watch_time()
         if isinstance(holder, Several):
             answers = [self.may(member, cap, path, data) for member in holder.members]
             return min((one for one in answers if one is not False), key=len, default=False)
@@ -1343,7 +1388,8 @@ class Search:
                 choice = Choice(allowed=set(allowed), subset=True)
             if not found:
                 # Without naming policies, the token gets all that the role allows by name.
-                allowed = [name for name in allowed if name != "default" or choice.takes(name)]
+                if data.get("allowed_policies") or globs:
+                    allowed = [name for name in allowed if name != "default" or choice.takes(name)]
                 if not allowed or not all(map(choice.takes, allowed)):
                     continue
                 choice = Choice(fixed=allowed)
@@ -1741,6 +1787,22 @@ class Search:
         if self.own.rights.root:
             return []
         self.start = time.process_time()
+        try:
+            return self.search()
+        except TooLong:
+            self.server.cut = True
+        finally:
+            self.start = None
+        del self.holders[20:]  # enough to look at for reasons
+        self.maybe = True
+        self.look_for_doubts()
+        return None
+
+    def watch_time(self):
+        if self.start is not None and time.process_time() - self.start > MOST_SECONDS:
+            raise TooLong
+
+    def search(self):
         for self.maybe in (False, True):
             self.waiting = False
             self.reasons = {}
@@ -1772,11 +1834,10 @@ class Search:
             if found is not None:
                 return found
             for way in ways:
-                if time.process_time() - self.start > MOST_SECONDS:
-                    self.server.cut = True
-                    return None
-                rest = (way.default, way.avoid)
+                self.watch_time()
                 for names in self.offers(way):
+                    useful = way.default and way.avoid and self.narrows(names - {"default"})
+                    rest = (way.default, way.avoid if useful else None)
                     if {(names, way.base, way.creates, *rest), (names, way.base, True, *rest)} & seen:
                         continue
                     seen.add((names, way.base, way.creates, *rest))
@@ -1911,6 +1972,7 @@ class Search:
 
     def writable(self, writer, choice):
         """Names of policies that this token may be able to write, among those of a choice."""
+        self.watch_time()
         mine = [pattern for pattern, rule in writer.rights.rules.items() if rule.caps & set(WRITES)]
         key = tuple(sorted(mine)), writer.rights.complete, choice.key()
         if key not in self.names_to_write:
@@ -1953,18 +2015,19 @@ class Search:
         elif not way and holder.entity:
             names |= more
         others, hidden, blind = self.together(names - {name}, mine)
-        if hidden and not way:
-            # With the rules of the policy itself, which it cannot tell apart.
-            others, blind = holder.rights, not holder.own
-        elif hidden and way.base == "own":
-            others |= self.own.rights
-            blind = False
+        if hidden and not (way and way.base != "own"):
+            # With the rules of the policy itself, which it cannot tell apart. The policies that
+            # the steps before added are not among the own ones.
+            others |= self.own.rights if way else holder.rights
+            blind = not (way or holder.own) or not self.own.policies.issuperset(hidden)
         creates = way.creates if way else holder.creates
         if blind:
             return ("no policy that it cannot see takes these rights away",)
         for path in ("auth/token/create", "auth/token/create-orphan") if creates else ():
             rule, certain = others.find(path)
-            if rule is None or certain and not (rule.denies or rule.denied or rule.wrap or rule.extra):
+            if rule is None:
+                certain = not any(rule_matches(pattern, path) for pattern in others.vague)
+            if certain and not (rule and (rule.denies or rule.denied or rule.wrap or rule.extra)):
                 return ()
         denies = sorted({pattern for pattern, rule in others.rules.items() if rule.denies})
         denies += sorted(others.vague)
@@ -2364,6 +2427,11 @@ def kv_reach(search, mount, version):
         names = search.server.names(lists + folder)
         if names is None:
             refused.append(folder)
+            rule, certain = search.own.rights.find(lists + folder)
+            if lists + folder in search.server.refused and certain and rule and (
+                "list" in rule.caps and not rule.wrap and not rule.extra
+            ):
+                search.server.failed[lists + folder] = 403  # it may have expired in between
             continue
         whole = whole and search.whole_list(lists + folder)
         for name in names:
@@ -2654,7 +2722,7 @@ def clean(text):
 
 
 def shorten(names, most=8):
-    names = list(names)
+    names = [re.sub(r"\s{3,}", "  ", name) for name in names]
     more = f" and {len(names) - most} more" if len(names) > most else ""
     return ", ".join(names[:most]) + more
 
@@ -2663,7 +2731,10 @@ def show(report):
     lines = []
     out = lines.append
     server = f"{report['product'] or 'Vault or OpenBao'} {report['version']}".strip()
-    out(f"{report['name'] or 'A token'} on {report['server']} ({server})")
+    # Many spaces could push the rest to the start of the next line of a terminal.
+    name = " ".join(str(report["name"] or "A token").split())
+    name = name if len(name) <= 100 else name[:100] + "..."
+    out(f"{name} on {report['server']} ({server})")
     out(f"Policies: {', '.join(report['policies']) or 'not visible'}")
     out("")
     control = report["full_control"]
@@ -2756,8 +2827,9 @@ def main(argv=None):
         "Use it only on systems that you own or are allowed to test.",
     )
     parser.add_argument("address", help="for example https://vault.example.com:8200")
-    parser.add_argument("--ca-cert", metavar="FILE", help="trust the certificates in this file")
-    parser.add_argument(
+    trust = parser.add_mutually_exclusive_group()
+    trust.add_argument("--ca-cert", metavar="FILE", help="trust the certificates in this file")
+    trust.add_argument(
         "-k", "--insecure", action="store_true", help="accept any certificate, only for a test network"
     )
     parser.add_argument(

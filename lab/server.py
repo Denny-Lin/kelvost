@@ -122,7 +122,7 @@ disable_mlock = true
             status, text = error.code, error.read()
         except http.client.RemoteDisconnected:  # a handler of the server crashed
             why = re.findall("panic serving.*", (self.folder / "server.log").read_text())[-1:]
-            print(f"NOTE {method} {path}: the server closed the connection {why}", flush=True)
+            print(f"NOTE in {self.folder.name}, {method} {path}: the server closed the connection {why}", flush=True)
             return 0, {}
         return status, json.loads(text) if text else {}
 

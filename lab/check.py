@@ -607,7 +607,11 @@ def main():
             more, lines = job.result()
             wrong += more
             print("\n".join(lines), flush=True)
-    print(f"=== {seal['version']}: {len(chosen)} cases, {wrong} wrong")
+    result = f"{seal['version']}: {len(chosen)} cases, {wrong} wrong"
+    print(f"=== {result}")
+    if os.environ.get("GITHUB_STEP_SUMMARY"):  # what GitHub shows on the page of the run
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as page:
+            page.write(f"{'**WRONG** ' if wrong else ''}{result}\n")
     sys.exit(bool(wrong))
 
 
