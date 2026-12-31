@@ -171,14 +171,16 @@ class Case:
         """True, or how the way has to fail."""
         if self.name == "old-parameter" and self.renames(facts):
             return "POST auth/userpass/users/new: 403"
-        if self.name == "end-slash" and not (not facts["bao"] and facts["version"] >= (2, 2, 2)):
-            return "sys/policies/acl/slashed: 403"  # older versions and OpenBao tell the paths apart
         return self.works
 
     def want(self, facts):
         if self.wanted == "upper":  # newer servers compare the rules with the name in lower case
             new = facts["version"] >= ((2, 6, 3) if facts["bao"] else (2, 1, 2))
             return "no" if new and (facts["plus"] or self.blind == "same") else "not certain"
+        if self.name in ("end-slash", "slash-limits"):
+            # Older versions and OpenBao tell the paths with and without a slash apart.
+            new = not facts["bao"] and facts["version"] >= (2, 2, 2)
+            return self.wanted if new else {"yes": "not certain", "not certain": "no"}[self.wanted]
         if self.wanted == "renames":  # newer versions change parameters to their new names
             return "not certain" if self.renames(facts) else "yes"
         if self.wanted == "upper-group":  # there, the rule never fits
@@ -599,7 +601,7 @@ ALL = [
     Case("default-avoided", "but it may ask for a token without it",
          text=rule("auth/token/create", "update", "sudo",
                    more='allowed_parameters = { "policies" = [], "no_default_policy" = [] }') + SEE,
-         setup=wide_default, want="renames", blind="same"),
+         setup=wide_default, want="yes", blind="same"),
     Case("default-in-user", "the same for a new user",
          text=rule("auth/userpass/users/*", "create", "update")
          + rule("auth/userpass/users", "list") + SEE + SEE_MFA,
@@ -796,7 +798,7 @@ ALL = [
     Case("slash-limits", "a rule with a slash at the end, and a wide one with limits",
          text=rule("sys/policies/acl/slash-limits/", "update")
          + rule("sys/policies/acl/*", "read", "update", more='allowed_parameters = { "note" = [] }'),
-         want="not certain", blind="same", taken=True),
+         want="yes", blind="same"),
     Case("ceiling", "it may write a policy that it has, with a name that looks special", want="yes",
          text=rule("sys/policies/acl/default-ceiling", "update") + SEE, policies=["default-ceiling"]),
     # Special tokens
