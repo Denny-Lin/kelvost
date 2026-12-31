@@ -788,7 +788,8 @@ class Care(unittest.TestCase):
         steps = kelvost.examine(server)["full_control"]["steps"] or []
         self.assertLess([step["do"] for step in steps].count("write_group"), 2)
 
-    def test_a_role_that_never_gives_default(self):
+    def test_a_role_that_does_not_add_default(self):
+        """A request that names the policy default still gets it."""
         policies = {
             "mine": rule("auth/token/create/ops", "update", "sudo") + rule("auth/token/roles/ops", "read") + SEE,
             "default": rule("sys/policies/acl/mine", "update"),
@@ -796,7 +797,7 @@ class Care(unittest.TestCase):
         for lists in {"disallowed_policies": ["x"]}, {"allowed_policies": ["default"]}, {}:
             role = {"orphan": True, "token_no_default_policy": True, **lists}
             server = Fake(policies, ["mine"], {"auth/token/roles/ops": role})
-            self.assertEqual(kelvost.examine(server)["full_control"]["answer"], "no")
+            self.assertEqual(kelvost.examine(server)["full_control"]["answer"], "yes")
 
     def test_a_role_for_batch_tokens(self):
         """It only says type=service if the rule lets this parameter through."""

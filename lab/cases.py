@@ -325,13 +325,13 @@ def two_policies_for_one_group(lab):
     lab.good("PUT", "sys/policies/acl/half-user", {"policy": text})
 
 
-def never_default(lab):
-    """A token role that leaves the policy default out, although default could change a policy."""
+def named_default(lab):
+    """A token role that does not add the policy default, but a request may name it."""
     old = lab.good("GET", "sys/policies/acl/default")["data"]["policy"]
     lab.good("PUT", "sys/policies/acl/default", {
-        "policy": old + rule("sys/policies/acl/never-default", "update"),
+        "policy": old + rule("sys/policies/acl/named-default", "update"),
     })  # fmt: skip
-    lab.good("POST", "auth/token/roles/never", {
+    lab.good("POST", "auth/token/roles/named", {
         "allowed_policies": ["default"], "orphan": True, "token_no_default_policy": True,
     })  # fmt: skip
 
@@ -737,10 +737,10 @@ ALL = [
          text=rule("identity/group/name/ops", "read", "update") + rule("auth/token/*", "deny")
          + rule("auth/userpass/users", "list") + SEE + SEE_MFA,
          setup=two_policies_for_one_group, want="yes"),
-    Case("never-default", "a role that never gives the policy default", setup=never_default, blind="same",
-         text=rule("auth/token/create/never", "update") + rule("auth/token/roles/never", "read") + SEE
+    Case("named-default", "a role that does not add the policy default", setup=named_default, blind="same",
+         text=rule("auth/token/create/named", "update") + rule("auth/token/roles/named", "read") + SEE
          + rule("auth/token/lookup-self", "read") + rule("sys/capabilities-self", "update")
-         + rule("sys/internal/ui/resultant-acl", "read"), no_default_policy=True),
+         + rule("sys/internal/ui/resultant-acl", "read"), no_default_policy=True, want="yes"),
     Case("approles-unlisted", "it may change AppRoles, but not list them", want="not certain", taken=True,
          text=rule("auth/approle/role/+", "read", "update") + SEE, blind="same"),
     Case("batch-logins", "a login method for batch tokens, and default forbids something",

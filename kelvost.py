@@ -1383,7 +1383,7 @@ class Search:
                     more = {**write[1], "token_no_default_policy": True}
                     avoid = without_default("entry", self.can(holder, (*write[0][0][0], more)))
                 default = self.adds_default(f"{folder}/{role}", write[2])
-                yield Way(Choice(denied=() if default else ["default"]), make, base, True, default, avoid)
+                yield Way(Choice(), make, base, True, default, avoid)
                 break
         for role in roles:
             path = f"auth/token/create/{role}"
@@ -1406,8 +1406,10 @@ class Search:
                 self.doubt(f"the token role {role} can also give the rights of other entities")
             allowed = data.get("allowed_policies") or []
             globs = data.get("allowed_policies_glob") or []
-            denied = list(data.get("disallowed_policies") or [])
-            no_default = bool(data.get("token_no_default_policy"))  # also if the request names it
+            denied = data.get("disallowed_policies") or []
+            # It only keeps the server from adding default. A request that names it still gets it, and
+            # for a role without any lists, the server ignores this setting.
+            no_default = bool(data.get("token_no_default_policy"))
             denied_globs = data.get("disallowed_policies_glob") or []
             conditions = list(bare[1]) + limits_of(data)
             if not no_default and (allowed or globs):
@@ -1417,18 +1419,14 @@ class Search:
                     matches(pattern, "default", True) for pattern in denied + denied_globs
                 )
             else:
-                default = not no_default and (
-                    "default" in holder.direct or bool(self.can(holder, ("sudo", path, None)))
-                )
-            if no_default and (allowed or globs or denied or denied_globs):
-                denied.append("default")
+                default = "default" in holder.direct or bool(self.can(holder, ("sudo", path, None)))
             if allowed or globs:
                 choice = Choice(allowed=set(allowed), globs=globs, denied=denied + denied_globs)
             elif denied or denied_globs:
                 choice = Choice(denied=denied + denied_globs)
                 allowed = sorted(holder.direct)  # what it gives if the request names none
             elif self.can(holder, ("sudo", path, None)):
-                choice = Choice(denied=["default"] if no_default else ())
+                choice = Choice()
                 bare = (bare[0] + [Need("sudo", path)], bare[1])
             elif not self.forbidden(holder):
                 continue
@@ -1437,18 +1435,12 @@ class Search:
                 continue
             else:
                 allowed = sorted(holder.direct)
-                choice = Choice(allowed=set(allowed) - ({"default"} if no_default else set()), subset=True)
+                choice = Choice(allowed=set(allowed), subset=True)
             if not found:
                 # Without naming policies, the token gets all that the role allows by name.
                 if data.get("allowed_policies") or globs:
                     allowed = [name for name in allowed if name != "default" or choice.takes(name)]
-                # The server compares them with what the role forbids before it takes default away.
-                wrong = any(
-                    matches(pattern, name, True) for name in allowed
-                    for pattern in (*(data.get("disallowed_policies") or ()), *denied_globs)
-                )
-                allowed = [name for name in allowed if not (no_default and name == "default")]
-                if not allowed or wrong or not all(map(choice.takes, allowed)):
+                if not allowed or not all(map(choice.takes, allowed)):
                     continue
                 choice = Choice(fixed=allowed)
 
