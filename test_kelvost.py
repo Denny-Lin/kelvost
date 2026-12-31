@@ -1138,6 +1138,31 @@ class Names(unittest.TestCase):
         with self.assertRaisesRegex(kelvost.Failure, "a few more times"):
             answer(lambda _, path: (200, {"num_uses": 9}) if path == "auth/token/lookup-self" else None)
 
+    def test_a_star_in_the_list_of_forbidden_policies(self):
+        # Only a letter there. The list with patterns is another one.
+        text = rule("auth/token/create/ci", "update") + rule("auth/token/roles/ci", "read")
+        for data, wanted in (
+            ({"disallowed_policies": ["adm*"]}, "yes"),
+            ({"disallowed_policies": [" Admin"]}, "no"),
+            ({"disallowed_policies_glob": ["adm*"]}, "no"),
+        ):
+            result = self.answer(text, {"auth/token/roles/ci": {**data, "orphan": True}})
+            self.assertEqual(result["answer"], wanted, data)
+
+    def test_upper_case_behind_a_prefix(self):
+        text = rule("sys/policies/acl/team-*", "update") + rule("sys/policies/acl/team-ops", "read")
+        for version, wanted in ("1.20.4", "not certain"), ("2.2.2", "no"):
+            result = self.answer(
+                text, policies={"team-ops": ""}, own=("mine", "team-ops"), version=version
+            )
+            self.assertEqual(result["answer"], wanted)
+        self.assertEqual(result["steps"], None)
+
+    def test_an_exact_rule_with_a_slash_at_the_end(self):
+        text = rule("auth/userpass/users/bob/", "create", "update") + rule("auth/userpass/users", "list")
+        for version, wanted in ("2.2.2", "yes"), ("2.2.1", "no"):
+            self.assertEqual(self.answer(text, version=version)["answer"], wanted)
+
     def test_a_prefix_where_names_can_be_read_but_not_listed(self):
         # That there is no user dev-new says nothing about others that begin with dev-.
         for text in (

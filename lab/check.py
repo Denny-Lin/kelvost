@@ -91,7 +91,7 @@ def execute(lab, steps, token, case):
             do(f"auth/token/roles/{step['role']}", {**data, **in_entry})
             result = token_of(do(f"auth/token/create/{step['role']}", {"policies": [policy], **more}))
         elif kind == "use_token_role":
-            data = {"policies": [policy]} if step["names_policy"] else {}
+            data = {"policies": step["policies"]} if step["names_policy"] else {}
             if step.get("no_default"):
                 data["no_default_policy"] = True
             if step["service"]:
@@ -205,7 +205,9 @@ def attack(lab, token, case):
         body = {"policy": everything(lab)}
         for name in [*policies, "new", "team-payments-new", "team/new"]:
             for path in f"sys/policies/acl/{name}", f"sys/policy/{name}":
-                for spelled in path, path.replace(name, name.title()), path + "/":
+                for spelled in (
+                    path, path.replace(name, name.title()), path[:-1] + path[-1].upper(), path + "/",
+                ):  # fmt: skip
                     do(spelled, body)
                 do(path, {"rules": body["policy"]})
                 do(path, body, "PATCH")

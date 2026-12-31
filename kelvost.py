@@ -968,29 +968,34 @@ class Several:
 class Choice:
     """Which policies a way can give."""
 
-    def __init__(self, fixed=None, allowed=None, globs=(), denied=(), subset=False):
+    def __init__(self, fixed=None, allowed=None, globs=(), denied=(), denied_globs=(), subset=False):
         self.subset = subset  # also several of the allowed ones at once
         self.fixed = None if fixed is None else frozenset(fixed)
         self.allowed = allowed  # None if any name will do
         self.globs = tuple(globs)
-        self.denied = tuple(denied)
+        # In the first list, a * is only a letter.
+        self.denied = tuple(name.strip().lower() for name in denied)
+        self.denied_globs = tuple(denied_globs)
         self.added = False  # whether default is only allowed because the server adds it
 
     def key(self):
         """The same for two choices that take the same names."""
         some = (one if one is None else frozenset(one) for one in (self.fixed, self.allowed))
-        return *some, self.globs, self.denied, self.subset, self.added
+        return *some, self.globs, self.denied, self.denied_globs, self.subset, self.added
 
     def takes(self, name):
         if name in NOT_ASSIGNABLE:
             return False
         if self.fixed is not None:
             return name in self.fixed
-        if any(matches(pattern, name, True) for pattern in self.denied):
+        if self.forbids(name):
             return False
         if self.allowed is None:
             return True
         return name in self.allowed or any(matches(glob, name, True) for glob in self.globs)
+
+    def forbids(self, name):
+        return name in self.denied or any(matches(glob, name, True) for glob in self.denied_globs)
 
     def patterns(self):
         """Patterns, as tokens, that every name it takes fits."""
@@ -1164,10 +1169,14 @@ class Search:
                 continue
             size = start.count("/")
             # A name in upper case escapes from a rule that forbids the name in lower case.
-            new = "/".join((*parts[:size], parts[size].upper(), *parts[size + 1 :]))
-            rule, _ = holder.rights.find(new)
-            if new != path and rule and cap in rule.caps:
-                yield new
+            # The rule that allows it may need the beginning of the name in lower case.
+            for place in range(len(parts[size])):
+                name = parts[size][:place] + parts[size][place:].upper()
+                new = "/".join((*parts[:size], name, *parts[size + 1 :]))
+                rule, _ = holder.rights.find(new)
+                if new != path and rule and cap in rule.caps:
+                    yield new
+                    break
             for pattern, rule in holder.rights.rules.items():
                 if rule.denies or pattern == pattern.lower():
                     continue
@@ -1192,6 +1201,8 @@ class Search:
         for pattern, rule in holder.rights.rules.items():
             if rule.denies:
                 continue
+            if Rights.either_slash and pattern.endswith("/") and not is_plus(pattern):
+                pattern = pattern[:-1]  # it counts for the path without the slash, too
             made = [meet(tokens(pattern), base, word) for word in FILL]
             for path in filter(None, made):
                 name = path[len(before) : len(path) - len(after)]
@@ -1531,15 +1542,13 @@ class Search:
             if not no_default and (allowed or globs):
                 allowed = allowed + ["default"]
             if allowed or globs or denied or denied_globs:
-                default = not no_default and not any(
-                    matches(pattern, "default", True) for pattern in denied + denied_globs
-                )
+                default = not no_default and not Choice(denied=denied, denied_globs=denied_globs).forbids("default")
             else:
                 default = "default" in holder.direct or bool(self.can(holder, ("sudo", path, None)))
             if allowed or globs:
-                choice = Choice(allowed=set(allowed), globs=globs, denied=denied + denied_globs)
+                choice = Choice(allowed=set(allowed), globs=globs, denied=denied, denied_globs=denied_globs)
             elif denied or denied_globs:
-                choice = Choice(denied=denied + denied_globs)
+                choice = Choice(denied=denied, denied_globs=denied_globs)
                 allowed = sorted(holder.direct)  # what it gives if the request names none
             elif self.can(holder, ("sudo", path, None)):
                 choice = Choice()
@@ -1576,7 +1585,8 @@ class Search:
                 text += "" if found else ", without naming a policy"
                 return Step(
                     "use_token_role", text + (" and type=service" if asks else ""), needs, conditions,
-                    role=role, policy=name, names_policy=bool(found), service=asks,
+                    role=role, policy=name, policies=name.split(" and "), names_policy=bool(found),
+                    service=asks,
                 )  # fmt: skip
 
             orphan = bool(data.get("orphan"))
@@ -1665,9 +1675,9 @@ class Search:
                     def make(
                         policy, path=path, found=found, called=called, data=data, unsure=unsure
                     ):
-                        text = f"make itself a member of the group {called}"
+                        text = f"add itself to the members of the group {called}"
                         if "policies" in data:
-                            text += f" and give the group the policy {policy}"
+                            text += f" and the policy {policy} to its policies"
                         return Step(
                             "join_group", text, found[0], found[1] + unsure, path=path,
                             entity=entity, policy=policy, sets="policies" in data,
@@ -2423,7 +2433,7 @@ class Search:
                 for path in "sys/policies/acl/" + name, "sys/policy/" + name:
                     if self.may(holder, "delete", path) is not False:
                         self.doubt(f"it can delete its policy {name}, which may forbid something")
-            if not holder.own and not holder.rights.complete:
+            if not holder.own and not holder.rights.complete and not isinstance(holder, Several):
                 self.doubt(
                     f"the policy {label(holder.policies)} has a rule with a name that depends on "
                     "the login"
@@ -2999,7 +3009,7 @@ def own_texts(search, rights, comparable):
     # Older versions of Vault, and OpenBao, leave out the rules with a + here.
     shown, read = (
         {
-            pattern: rule.caps for pattern, rule in one.rules.items()
+            pattern: rule.caps or {"deny"} for pattern, rule in one.rules.items()
             if rights.complete or not is_plus(pattern)
         }
         for one in (rights, whole)

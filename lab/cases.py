@@ -178,6 +178,8 @@ class Case:
         if self.wanted == "upper":  # newer servers compare the rules with the name in lower case
             new = facts["version"] >= ((2, 6, 3) if facts["bao"] else (2, 1, 2))
             return "no" if new and (facts["plus"] or self.blind == "same") else "not certain"
+        if self.name == "new-user-slash":
+            return "yes" if not facts["bao"] and facts["version"] >= (2, 2, 2) else "no"
         if self.name in ("end-slash", "slash-limits"):
             # Older versions and OpenBao tell the paths with and without a slash apart.
             new = not facts["bao"] and facts["version"] >= (2, 2, 2)
@@ -313,6 +315,10 @@ def hidden_power(lab):
     lab.good("PUT", "sys/policies/acl/power", {"policy": rule("sys/policies/acl/power", "update")})
     lab.good("POST", "identity/entity/name/carol", {"policies": ["power"]})
     lab.good("POST", "auth/token/roles/child", {"allowed_policies": ["orders"]})
+
+
+def starred_role(lab):
+    lab.good("POST", "auth/token/roles/starred", {"disallowed_policies": ["platform-*"], "orphan": True})
 
 
 def comma_role(lab):
@@ -839,6 +845,16 @@ ALL = [
          text=rule("sys/policies/acl/power", "deny") + rule("auth/token/create/child", "update")
          + rule("auth/token/roles/child", "read") + rule("auth/token/roles", "list") + SEE + SEE_MFA,
          login="carol", setup=hidden_power, want="not certain", blind="same", taken=True),
+    Case("starred-role", "a token role with a star in its list of forbidden policies, where it means nothing",
+         text=rule("auth/token/create/starred", "update") + rule("auth/token/roles/starred", "read") + SEE,
+         setup=starred_role, want="yes", blind="same"),
+    Case("prefix-spelling", "it may change all policies with a prefix, but not its own",
+         text=rule("sys/policies/acl/prefix-*", "create", "update")
+         + rule("sys/policies/acl/prefix-spelling", "read") + rule("sys/policies/acl/default", "read")
+         + rule("sys/policies/acl", "list"), want="upper", blind="same"),
+    Case("new-user-slash", "it may write a user, by a rule with a slash at the end",
+         text=rule("auth/userpass/users/new/", "create", "update") + rule("auth/userpass/users", "list")
+         + SEE + SEE_MFA, blind="same"),
     Case("approle-opened", "it may change an AppRole, but not get a secret ID", want="not certain",
          text=rule("auth/approle/role/platform/*", "read", "update") + rule("auth/approle/role/platform", "read")
          + rule("auth/approle/role/platform/secret-id", "deny")
