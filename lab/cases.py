@@ -189,7 +189,7 @@ class Case:
         if self.wanted == "renames":  # newer versions change parameters to their new names
             return "not certain" if self.renames(facts) else "yes"
         if self.wanted == "upper-group":  # there, the rule never fits
-            return "not certain" if not facts["bao"] and facts["version"] >= (2, 2) else "yes"
+            return "not certain" if not facts["bao"] and facts["version"] >= (2, 1, 2) else "yes"
         if self.wanted == "patch":
             return "yes" if facts["bao"] and facts["version"] >= (2, 6, 1) else "no"
         if self.wanted == "yes" and "root" in self.policies:

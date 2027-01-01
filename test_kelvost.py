@@ -1166,6 +1166,24 @@ class Names(unittest.TestCase):
         self.assertIsNone(server.names("sys/./policies"))
         self.assertEqual(server.failed, {})
 
+    def test_which_rules_allow_a_list(self):
+        """An error only where each server would have to allow it."""
+        for text, wanted in (
+            (rule("auth/*", "list") + rule("auth/userpass/+", "deny"), False),
+            (rule("auth/*", "list") + rule("auth/userpass/users/*", "read"), False),
+            (rule("auth/*", "list") + rule("auth/userpass/users", "read"), False),
+            (rule("auth/*", "read") + rule("auth/userpass/users", "list"), True),
+            (rule("auth/*", "list"), True),
+            (rule("auth/+/users", "list"), True),
+            (rule("auth/userpass/users", "list", more='min_wrapping_ttl = "1s"'), False),
+        ):
+            server = Fake({"mine": text + SEE}, ["mine"])
+            ask_ = server.ask
+            server.ask = lambda method, path, body=None, ask_=ask_: (
+                (403, None) if path == "auth/userpass/users" else ask_(method, path, body)
+            )
+            self.assertEqual("auth/userpass/users" in kelvost.examine(server)["errors"], wanted, text)
+
     def test_refused_mounts(self):
         for status, wanted in (403, ["sys/internal/ui/mounts"]), (0, []):
             server = Fake({"mine": SEE}, ["mine"])
@@ -1298,6 +1316,19 @@ class Names(unittest.TestCase):
             for version, wanted in ("2.1.1", "not certain"), ("2.1.2", "no"):
                 result = self.answer(text, policies={name: ""}, own=("mine", name), version=version)
                 self.assertEqual(result["answer"], wanted, (allowed, version))
+                if result["steps"]:
+                    self.assertIn("space", str(result["steps"][0]["conditions"]))
+        text = rule("sys/policies/acl/+", "update") + rule("sys/policies/acl/1*", "read")
+        text += rule("sys/policies/acl/mine", "read") + rule("sys/policies/acl/admin", "read")
+        result = self.answer(text, policies={"1a": ""}, own=("mine", "1a"), version="2.1.1")
+        self.assertNotEqual(result["answer"], "no")
+        report = kelvost.examine(Fake(
+            {"app": rule("sys/policies/acl/app*", "update") + rule("sys/policies/acl/app", "read")}, ["app"],
+            version="2.1.1",
+        ))  # fmt: skip
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            kelvost.show(report)
+        self.assertIn('"sys/policies/acl/app "', out.getvalue())
 
     def test_delete_a_policy_in_another_spelling(self):
         text = rule("sys/policies/acl/mine", "update") + rule("sys/policies/acl/team-*", "read", "delete")
@@ -1323,12 +1354,15 @@ class Names(unittest.TestCase):
         text = rule("auth/token/create/ops", "update") + rule("auth/token/roles/ops", "read") + SEE
         text += rule("identity/entity/id/e1", "read")
         team = rule("sys/policies/acl/{{identity.entity.metadata.team}}", "update")
-        for version, wanted in ("2.0.0", "yes"), ("2.0.1", "not certain"), ("", "not certain"):
+        for version, name, wanted in (
+            ("2.0.0", "*", "yes"), ("2.0.1", "*", "not certain"), ("", "*", "not certain"),
+            ("2.0.3", "a/b", "no"), ("2.0.4", "a/b", "not certain"), ("2.0.4", "ab", "no"),
+        ):  # fmt: skip
             server = Fake(
                 {"mine": text, "team": team}, ["mine"],
                 {
                     "auth/token/roles/ops": {"allowed_policies": ["team"]},
-                    "identity/entity/id/e1": {"name": "svc", "metadata": {"team": "*"}},
+                    "identity/entity/id/e1": {"name": "svc", "metadata": {"team": name}},
                 },
                 version=version,
             )  # fmt: skip

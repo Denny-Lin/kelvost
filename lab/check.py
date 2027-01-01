@@ -278,7 +278,7 @@ def attack(lab, token, case):
             return True
         # Last, because it could also take a right away that it needs for something else.
         for name in [*policies, "new"]:
-            for spelled in name, name.upper(), name[:-1] + name[-1].upper(), name + " ":
+            for spelled in name, name.upper(), name[:-1] + name[-1].upper(), name + " ", " " + name:
                 do(f"sys/policies/acl/{spelled}", method="DELETE")
         for group in groups:
             do(f"identity/group/id/{group}", {"member_entity_ids": []})

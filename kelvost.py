@@ -1268,12 +1268,13 @@ class Search:
     def expect_list(self, folder):
         """Note an error if the server refused a list that the rules allow. The token may have expired."""
         rights, plain = self.own.rights, folder.rstrip("/")
-        # The server looks for a rule for the path with the slash, and only an exact one without it counts.
-        rule, certain = rights.find(plain + "/")
-        if plain in rights.rules and plain + "/" not in rights.rules:
-            rule, certain = rights.find(plain)
-        if folder in self.server.refused and certain and rule and (
-            "list" in rule.caps and not rule.wrap and not rule.extra
+        # An exact rule counts first, with the slash at the end and then without. If there is none, servers
+        # differ in which of the two paths they look for, so each rule that fits has to allow it.
+        exact = [path for path in (plain + "/", plain) if path in rights.rules]
+        found = [rights.find(path) for path in exact[:1] or (plain + "/", plain)]
+        found = [(rule, certain) for rule, certain in found if rule or not certain]
+        if folder in self.server.refused and found and all(
+            certain and "list" in rule.caps and not rule.wrap and not rule.extra for rule, certain in found
         ):
             self.server.failed[folder] = 403
 
@@ -2488,10 +2489,20 @@ class Search:
                 for pattern, rule in holder.rights.rules.items()
                 for top in ("sys/policies/acl/*", "sys/policy/*")
             ) or (holder.own and not holder.rights.complete):
+                able = [
+                    tokens(pattern.lower()) for pattern, rule in holder.rights.rules.items() if "delete" in rule.caps
+                ]
                 for name in sorted(holder.policies | stops):
                     paths = ["sys/policies/acl/" + name, "sys/policy/" + name]
                     if not isinstance(holder, Several):
-                        paths += [other for path in paths for other in self.respelled(holder, "delete", path)]
+                        paths = itertools.chain(paths, (
+                            other for path in paths
+                            if any(  # building all spellings takes a while, so only where one may fit
+                                meet(one, tuple(path[: -len(name)] + near), "") is not None
+                                for one in able for near in (name, name + " ", " " + name)
+                            )
+                            for other in self.respelled(holder, "delete", path)
+                        ))  # fmt: skip
                     if any(self.may(holder, "delete", path) is not False for path in paths):
                         whose = "its" if name in holder.policies else "another token's"
                         self.doubt(f"it can delete {whose} policy {name}, which may forbid something")
@@ -3003,9 +3014,10 @@ def examine(server, spend=False):
                 for key, value in (info.get("metadata") or {}).items():
                     facts["names"]["identity.entity.metadata." + key] = value
         if product != "Vault" or release >= [2, 0, 1] or not release:
-            # These fill in no name that could change what a rule means. Vault takes a slash, if it is not
-            # set up to refuse that.
-            facts["names"] = {key: value for key, value in facts["names"].items() if not {*"/*+"} & {*str(value)}}
+            # These fill in no name that could change what a rule means. A newer Vault refuses a slash only
+            # if it is set up like that.
+            letters = {*"*+"} if product == "Vault" and [2, 0, 1] <= release < [2, 0, 4] else {*"/*+"}
+            facts["names"] = {key: value for key, value in facts["names"].items() if not letters & {*str(value)}}
         own_texts(search, rights, shown is not None and bool(policies))
         search.hides_limits = enterprise or (
             not facts.get("texts")
@@ -3111,6 +3123,11 @@ def shorten(names, most=8):
     return ", ".join(names[:most]) + more
 
 
+def visible(path):
+    """A path for the output, in quotes if a space in it could be overlooked."""
+    return f'"{path}"' if " " in path else path
+
+
 def show(report):
     lines = []
     out = lines.append
@@ -3136,7 +3153,7 @@ def show(report):
         needs = {}
         for need in step["needs"]:
             needs.setdefault(need["path"], []).append(need["capability"])
-        out("       with " + ", ".join(f"{'+'.join(c)} on {p}" for p, c in needs.items()))
+        out("       with " + ", ".join(f"{'+'.join(c)} on {visible(p)}" for p, c in needs.items()))
         for condition in dict.fromkeys(step["conditions"]):
             out(f"       if {condition}")
         last = 0 if step["do"] in OWN else step["by"] if step["do"] == "write_policy" else number
