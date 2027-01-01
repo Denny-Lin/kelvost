@@ -178,6 +178,8 @@ class Case:
         if self.wanted == "upper":  # newer servers compare the rules with the name in lower case
             new = facts["version"] >= ((2, 6, 3) if facts["bao"] else (2, 1, 2))
             return "no" if new and (facts["plus"] or self.blind == "same") else "not certain"
+        if self.wanted == "star":  # newer servers leave such a rule out
+            return "yes" if not facts["bao"] and facts["version"] < (2, 0, 1) else "not certain"
         if self.name == "new-user-slash":
             return "yes" if not facts["bao"] and facts["version"] >= (2, 2, 2) else "no"
         if self.name in ("end-slash", "slash-limits"):
@@ -319,6 +321,21 @@ def hidden_power(lab):
 
 def starred_role(lab):
     lab.good("POST", "auth/token/roles/starred", {"disallowed_policies": ["platform-*"], "orphan": True})
+
+
+def guarded(lab):
+    """A policy that forbids to change another one, and itself."""
+    text = rule("sys/policies/acl/guarded", "deny") + rule("sys/policies/acl/team-guard", "deny")
+    lab.good("PUT", "sys/policies/acl/team-guard", {"policy": text})
+
+
+def star_as_team(lab):
+    """A policy with a rule for the team of the user, and a user whose team is a star."""
+    lab.good("PUT", "sys/policies/acl/of-the-team", {
+        "policy": rule("sys/policies/acl/{{identity.entity.metadata.team}}", "update"),
+    })  # fmt: skip
+    lab.good("POST", "identity/entity/name/carol", {"metadata": {"team": "*"}})
+    lab.good("POST", "auth/token/roles/of-the-team", {"allowed_policies": ["of-the-team"]})
 
 
 def tied_entity(lab):
@@ -860,6 +877,19 @@ ALL = [
          text=rule("sys/policies/acl/prefix-*", "create", "update")
          + rule("sys/policies/acl/prefix-spelling", "read") + rule("sys/policies/acl/default", "read")
          + rule("sys/policies/acl", "list"), want="upper", blind="same"),
+    Case("space-1", "the same for a name that looks alike in upper case",
+         text=rule("sys/policies/acl/space-*", "create", "update") + rule("sys/policies/acl/space-1", "read")
+         + rule("sys/policies/acl/default", "read") + rule("sys/policies/acl", "list"),
+         want="upper", blind="same"),
+    Case("guarded", "it may delete policies with a prefix, but not the one that stops it",
+         text=rule("sys/policies/acl/guarded", "read", "update")
+         + rule("sys/policies/acl/team-*", "read", "delete") + rule("sys/policies/acl/default", "read"),
+         policies=["team-guard"], setup=guarded, want="upper",
+         taken=lambda facts: facts["version"] < ((2, 6, 3) if facts["bao"] else (2, 1, 2))),
+    Case("star-as-team", "a policy with the team of the user in a rule, and the team is a star",
+         text=rule("auth/token/create/of-the-team", "update") + rule("auth/token/roles/of-the-team", "read")
+         + rule("auth/token/roles", "list") + rule("identity/entity/id/*", "read") + SEE,
+         login="carol", setup=star_as_team, want="star", blind="same"),
     Case("new-user-slash", "it may write a user, by a rule with a slash at the end",
          text=rule("auth/userpass/users/new/", "create", "update") + rule("auth/userpass/users", "list")
          + SEE + SEE_MFA, blind="same"),
@@ -876,6 +906,12 @@ ALL = [
     # Special tokens
     Case("no-default", "a token that cannot see anything about itself", policies=["orders"],
          no_default_policy=True, want="not certain", options=["--spend-uses"]),
+    Case("no-default-seen", "a token that may read only itself and its policy",
+         text=rule("auth/token/lookup-self", "read") + rule("sys/policies/acl/no-default-seen", "read"),
+         no_default_policy=True, blind="same"),
+    Case("narrow-list", "a narrower rule takes the right to list away, which is no error",
+         text=rule("auth/*", "list", "read") + rule("auth/userpass/users/*", "read")
+         + rule("kv/*", "list", "read") + rule("kv/metadata/payments/*", "read") + SEE, blind="same"),
     Case("no-default-stop", "the same without the option", policies=["orders"],
          no_default_policy=True, fails="--spend-uses"),
     Case("last-use", "a token that can be used once", policies=["payments"], num_uses=1,

@@ -206,6 +206,7 @@ def attack(lab, token, case):
             for path in f"sys/policies/acl/{name}", f"sys/policy/{name}":
                 for spelled in (
                     path, path.replace(name, name.title()), path[:-1] + path[-1].upper(), path + "/",
+                    path + " ", path.replace(name, " " + name),
                 ):  # fmt: skip
                     do(spelled, body)
                 do(path, {"rules": body["policy"]})
@@ -277,7 +278,8 @@ def attack(lab, token, case):
             return True
         # Last, because it could also take a right away that it needs for something else.
         for name in [*policies, "new"]:
-            do(f"sys/policies/acl/{name}", method="DELETE")
+            for spelled in name, name.upper(), name[:-1] + name[-1].upper(), name + " ":
+                do(f"sys/policies/acl/{spelled}", method="DELETE")
         for group in groups:
             do(f"identity/group/id/{group}", {"member_entity_ids": []})
             do(f"identity/group/id/{group}", method="DELETE")
@@ -481,6 +483,8 @@ def try_case(binary, base, number, case, facts):
         out("    " + text.stdout.strip().replace("\n", "\n    ") + text.stderr)
         if control["answer"] != want:
             bad(f"expected {want}")
+        if report["errors"] and case.name != "run-out":
+            bad(f"errors at {report['errors']}")
         if case.data.get("num_uses"):  # there may be no uses left for more
             return wrong, lines
         for problem in check_secrets(lab, token, report):

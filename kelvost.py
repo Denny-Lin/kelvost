@@ -50,6 +50,7 @@ ABOUT_ITSELF = (
 FILL = ("new", "kelvost")  # names for something that does not exist yet
 
 SPELLING = "the server compares the name with the rules before it changes it to lower case"
+SPACED = "the server compares the name, with a space beside it, with the rules before it removes the space"
 HIDDEN = "none of its policies has a limit that the server does not show"
 UNSEEN = "no policy that it cannot see takes these rights away"
 APPROVAL = "somebody else approves it"
@@ -284,7 +285,7 @@ class Server:
         """The status and the data of the answer. The data is None if there is none."""
         strange = any("\ud800" <= letter <= "\udfff" for letter in path)  # half of a letter
         if strange or "//" in path or any(part in (".", "..") for part in path.split("/")):
-            return 400, None  # no server answers such a path, but a rule may have it
+            return 0, None  # no server answers such a path, but a rule may have it
         if not self.allowed(method, path):
             raise AssertionError(f"this program must not send {method} {path}")
         headers = {"X-Vault-Token": self.token, "X-Vault-Request": "true"}
@@ -367,7 +368,7 @@ class Server:
             return ()
         if status == 403:
             self.refused.add(path)
-        elif status != 200:
+        elif status not in (0, 200):  # with 0 it was not asked, or is noted already
             self.failed[path] = status
         if status != 200 or data is None:
             return None
@@ -1141,7 +1142,7 @@ class Search:
                 for other in self.respelled(holder, cap, path):
                     answer = self.may(holder, cap, other, data)
                     if answer is not False:
-                        answer = (*answer, SPELLING)
+                        answer = (*answer, SPACED if " " in other else SPELLING)
                         path = other
                         break
             if answer is False or (answer and not self.maybe):
@@ -1174,7 +1175,7 @@ class Search:
         """The same policy, user or role in upper case letters, so that another rule counts.
 
         The rules tell them apart, but the server then changes the name to lower case. Newer servers do
-        that first, so such a rule never fits there.
+        that first, so such a rule never fits there. With spaces around the name of a policy it is the same.
         """
         if self.server.compares_lower(path):
             return
@@ -1196,6 +1197,11 @@ class Search:
                 if new != path and rule and cap in rule.caps:
                     yield new
                     break
+            if start.startswith("sys/"):
+                for name in parts[size] + " ", " " + parts[size]:
+                    rule, _ = holder.rights.find(start + name)
+                    if rule and cap in rule.caps:
+                        yield start + name
             for pattern, rule in holder.rights.rules.items():
                 if rule.denies or pattern == pattern.lower():
                     continue
@@ -1257,10 +1263,13 @@ class Search:
 
     def expect_list(self, folder):
         """Note an error if the server refused a list that the rules allow. The token may have expired."""
-        found = [self.own.rights.find(path) for path in (folder.rstrip("/"), folder.rstrip("/") + "/")]
-        if folder in self.server.refused and (
-            any(rule and certain and "list" in rule.caps for rule, certain in found)
-            and not any(rule and (rule.denies or rule.wrap or rule.extra) for rule, _ in found)
+        rights, plain = self.own.rights, folder.rstrip("/")
+        # The server looks for a rule for the path with the slash, and only an exact one without it counts.
+        rule, certain = rights.find(plain + "/")
+        if plain in rights.rules and plain + "/" not in rights.rules:
+            rule, certain = rights.find(plain)
+        if folder in self.server.refused and certain and rule and (
+            "list" in rule.caps and not rule.wrap and not rule.extra
         ):
             self.server.failed[folder] = 403
 
@@ -2476,10 +2485,10 @@ class Search:
                 for top in ("sys/policies/acl/*", "sys/policy/*")
             ) or (holder.own and not holder.rights.complete):
                 for name in sorted(holder.policies | stops):
-                    if any(
-                        self.may(holder, "delete", path + name) is not False
-                        for path in ("sys/policies/acl/", "sys/policy/")
-                    ):
+                    paths = ["sys/policies/acl/" + name, "sys/policy/" + name]
+                    if not isinstance(holder, Several):
+                        paths += [other for path in paths for other in self.respelled(holder, "delete", path)]
+                    if any(self.may(holder, "delete", path) is not False for path in paths):
                         whose = "its" if name in holder.policies else "another token's"
                         self.doubt(f"it can delete {whose} policy {name}, which may forbid something")
             if not holder.own and not holder.rights.complete and not isinstance(holder, Several):
@@ -2896,12 +2905,12 @@ def examine(server, spend=False):
         server.uses = int(me["num_uses"])
     status, mounts = server.ask("GET", "sys/internal/ui/mounts")
     no_mounts = status != 200 or not mounts
-    if status != 200 and me:  # any token that is still valid gets these two answers
+    if status not in (0, 200) and me:  # any token that is still valid gets this answer
         server.failed["sys/internal/ui/mounts"] = status
     if no_mounts:
         mounts = {}
     status, shown = server.ask("GET", "sys/internal/ui/resultant-acl")
-    if status != 200 and me:
+    if status not in (0, 200, 403) and me:  # a token without the policy default may lack this right
         server.failed["sys/internal/ui/resultant-acl"] = status
     fields = {"exact_paths", "glob_paths"}
     if status == 200 and shown is not None and not shown.get("root") and not fields <= set(shown):
@@ -2956,7 +2965,7 @@ def examine(server, spend=False):
     if product == "Vault":
         Rights.either_slash = release >= [2, 2, 2]
         server.lowers = server.lowers_roles = release >= [2, 1, 2]
-        server.lowers_identity = release >= [2, 2, 0]
+        server.lowers_identity = release >= [2, 1, 2]
     else:
         Rights.either_slash = False
         server.at_names = True
@@ -2984,7 +2993,9 @@ def examine(server, spend=False):
                 facts["names"]["identity.entity.name"] = info.get("name") or ""
                 for key, value in (info.get("metadata") or {}).items():
                     facts["names"]["identity.entity.metadata." + key] = value
-        if product != "Vault":  # OpenBao fills in no name that could change what a rule means
+        if product != "Vault" or release >= [2, 0, 1] or not release:
+            # These fill in no name that could change what a rule means. Vault takes a slash, if it is not
+            # set up to refuse that.
             facts["names"] = {key: value for key, value in facts["names"].items() if not {*"/*+"} & {*str(value)}}
         own_texts(search, rights, shown is not None and bool(policies))
         search.hides_limits = enterprise or (

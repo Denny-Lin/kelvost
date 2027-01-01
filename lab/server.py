@@ -106,7 +106,7 @@ disable_mlock = true
     def call(self, method, path, data=None, token=None):
         """Status and answer of a request, as root if no token is given."""
         request = urllib.request.Request(
-            f"{self.url}/v1/{path}", method=method, data=json.dumps(data or {}).encode()
+            f"{self.url}/v1/{path.replace(' ', '%20')}", method=method, data=json.dumps(data or {}).encode()
             if method in ("PUT", "POST", "PATCH") else None,
         )  # fmt: skip
         if method == "PATCH":

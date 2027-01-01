@@ -1148,6 +1148,52 @@ class Names(unittest.TestCase):
         )
         self.assertEqual(kelvost.examine(server)["errors"], ["transit/keys"])
 
+    def test_a_list_that_should_not_work(self):
+        """What the rules forbid is no error, and what was never asked is none either."""
+        for path in "auth/userpass/users", "sys/internal/ui/resultant-acl":
+            text = rule("auth/*", "list", "read") + rule("auth/userpass/users/*", "read") + SEE
+            server = Fake({"mine": text}, ["mine"])
+            ask_ = server.ask
+
+            def ask(method, place, body=None, path=path, ask_=ask_):
+                return (403, None) if place == path else ask_(method, place, body)
+
+            server.ask = ask
+            self.assertEqual(kelvost.examine(server)["errors"], [], path)
+        server = kelvost.Server("https://vault.test", "t")
+        server.uses = 0
+        self.assertIsNone(server.names("sys/policies/acl"))
+        self.assertIsNone(server.names("sys/./policies"))
+        self.assertEqual(server.failed, {})
+
+    def test_refused_mounts(self):
+        for status, wanted in (403, ["sys/internal/ui/mounts"]), (0, []):
+            server = Fake({"mine": SEE}, ["mine"])
+            ask_ = server.ask
+            server.ask = lambda method, path, body=None, status=status, ask_=ask_: (
+                (status, None) if path == "sys/internal/ui/mounts" else ask_(method, path, body)
+            )
+            self.assertEqual(kelvost.examine(server)["errors"], wanted)
+
+    def test_a_name_with_a_space_at_the_end(self):
+        server = Fake({"mine": rule("kv/*", "list", "read")}, ["mine"], lists={"kv/metadata/": ["a "]})
+        server.me["policies"] = ["root"]
+        ask_ = server.ask
+
+        def ask(method, path, body=None):
+            if path == "sys/internal/ui/resultant-acl":
+                return 200, {"root": True}
+            if method == "POST" and "capabilities" in path:  # the server leaves the space out
+                return 200, {one.strip(): ["root"] for one in body["paths"]}
+            return ask_(method, path, body)
+
+        server.ask = ask
+        keys = kelvost.examine(server)["secrets"][0]["keys"]
+        self.assertEqual([(key["name"], "read" in key["can"]) for key in keys], [("a ", True)])
+
+    def test_unlock_a_user(self):
+        self.assertEqual(answer(rule("sys/locked-users/+/unlock/+", "update") + SEE), "no")
+
     def test_a_folder_beside_the_transit_keys(self):
         # Some versions list import/ there, once a key was imported.
         text = rule("transit/keys", "list") + rule("transit/decrypt/*", "update") + rule("transit/keys/*", "read")
@@ -1207,6 +1253,49 @@ class Names(unittest.TestCase):
             )
             self.assertEqual(result["answer"], wanted)
         self.assertEqual(result["steps"], None)
+
+    def test_a_space_beside_the_name_of_a_policy(self):
+        for allowed, name in ("team-*", "team-1"), ("app*", "app"):
+            text = rule(f"sys/policies/acl/{allowed}", "update") + rule(f"sys/policies/acl/{name}", "read")
+            for version, wanted in ("2.1.1", "not certain"), ("2.1.2", "no"):
+                result = self.answer(text, policies={name: ""}, own=("mine", name), version=version)
+                self.assertEqual(result["answer"], wanted, (allowed, version))
+
+    def test_delete_a_policy_in_another_spelling(self):
+        text = rule("sys/policies/acl/mine", "update") + rule("sys/policies/acl/team-*", "read", "delete")
+        for name in "team-guard", "team-1":
+            guard = rule("sys/policies/acl/mine", "deny") + rule(f"sys/policies/acl/{name}", "deny")
+            for version, wanted in ("2.1.1", "not certain"), ("2.1.2", "no"):
+                result = self.answer(text, policies={name: guard}, own=("mine", name), version=version)
+                self.assertEqual(result["answer"], wanted, (name, version))
+
+    def test_a_group_in_upper_case(self):
+        text = rule("identity/group/name/Admins", "create", "update", "read")
+        text += rule("sys/policies/acl/ops-*", "update", "read")
+        for version, wanted in ("2.1.1", "yes"), ("2.1.2", "not certain"):
+            group = {"id": "g1", "name": "Admins", "type": "internal", "policies": ["ops-a"]}
+            server = Fake(
+                {"mine": text + SEE, "ops-a": ""}, ["mine"], {"identity/group/name/Admins": group},
+                version=version,
+            )  # fmt: skip
+            server.me["entity_id"] = "e1"
+            self.assertEqual(kelvost.examine(server)["full_control"]["answer"], wanted)
+
+    def test_a_star_as_a_name_from_the_login(self):
+        text = rule("auth/token/create/ops", "update") + rule("auth/token/roles/ops", "read") + SEE
+        text += rule("identity/entity/id/e1", "read")
+        team = rule("sys/policies/acl/{{identity.entity.metadata.team}}", "update")
+        for version, wanted in ("2.0.0", "yes"), ("2.0.1", "not certain"), ("", "not certain"):
+            server = Fake(
+                {"mine": text, "team": team}, ["mine"],
+                {
+                    "auth/token/roles/ops": {"allowed_policies": ["team"]},
+                    "identity/entity/id/e1": {"name": "svc", "metadata": {"team": "*"}},
+                },
+                version=version,
+            )  # fmt: skip
+            server.me["entity_id"] = "e1"
+            self.assertEqual(kelvost.examine(server)["full_control"]["answer"], wanted, version)
 
     def test_an_exact_rule_with_a_slash_at_the_end(self):
         text = rule("auth/userpass/users/bob/", "create", "update") + rule("auth/userpass/users", "list")
@@ -1353,6 +1442,25 @@ class Network(unittest.TestCase):
                 self.assertEqual(server.read("sys/policies/acl/a"), {"policy": "x"})
                 server.link.close()
             self.assertEqual(len(asked), 0 if wanted else 1)  # the token stays here otherwise
+
+    def test_a_handshake_without_end(self):
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+        server = kelvost.Server(f"https://127.0.0.1:{listener.getsockname()[1]}", "t")
+        start = time.monotonic()
+        with unittest.mock.patch.object(kelvost, "MOST_WAIT", 0.3):
+            with self.assertRaisesRegex(kelvost.Failure, "did not finish"):
+                server.read("sys/policies/acl/a")
+        self.assertLess(time.monotonic() - start, 20)
+
+    def test_namespaces_are_not_looked_at(self):
+        for name in "VAULT_NAMESPACE", "BAO_NAMESPACE":
+            out = io.StringIO()
+            with unittest.mock.patch.dict("os.environ", {"VAULT_TOKEN": "t", name: "team"}), (
+                unittest.mock.patch.multiple(kelvost, examine=lambda *_: None, show=lambda report: None)
+            ), contextlib.redirect_stderr(out):  # fmt: skip
+                kelvost.main(["https://127.0.0.1:1"])
+            self.assertIn(name, out.getvalue())
 
     def test_a_result_that_cannot_be_written(self):
         code = "import kelvost, os; kelvost.main = lambda: print('x' * 99999)\nkelvost._run()"
