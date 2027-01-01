@@ -8,11 +8,11 @@ shows which rules a token has, but not what they add up to. `kelvost` works out:
 - whether the token can get full control of the server, by which steps and with which rights
 - which secrets and secret engines it can reach
 
-It carries nothing out, you do the steps yourself. Defenders can use it the same way, to see the blast
+It does not carry out the steps; you do that yourself. Defenders can use it the same way, to see the blast
 radius of a leaked token.
 
-> **First version.** It does not follow everything yet, see
-> [what it does not tell you](https://github.com/Denny-Lin/kelvost/blob/main/docs/ways.md#what-it-does-not-tell-you). Use it only on systems that you
+> **First version.** It does not follow everything yet, such as LDAP and Kubernetes logins or
+> namespaces, see [what it does not tell you](https://github.com/Denny-Lin/kelvost/blob/main/docs/ways.md#what-it-does-not-tell-you). Use it only on systems that you
 > own or are allowed to test.
 
 ## Features
@@ -51,17 +51,19 @@ Secrets it can reach: none that it can see
 This is what the given token can do itself. Another token that it can get may reach more.
 ```
 
-It is not certain because this account may not see whether the two `if` are true. On the test server
-they were, and the two steps gave full control.
+It is not certain because `kelvost` could not check the two `if` lines. On the test server both were true, and
+the two steps gave full control.
 
 ## Installation
 
-You need Python 3.9 or later. Clone this repository and run `python3 kelvost.py --help`, or install it:
+You need Python 3.9 or later.
 
 ```
-pipx install .
-kelvost --help
+pipx install kelvost
 ```
+
+Or download the single file [kelvost.py](https://raw.githubusercontent.com/Denny-Lin/kelvost/main/kelvost.py)
+and write `python3 kelvost.py` instead of `kelvost`.
 
 ## Usage
 
@@ -69,10 +71,14 @@ kelvost --help
 kelvost https://vault.example.com:8200
 ```
 
-It asks for the token, or takes it from `VAULT_TOKEN` or `BAO_TOKEN`.
+It takes the token from `VAULT_TOKEN` or, if that is not set, from `BAO_TOKEN`. If neither is set, it
+asks for it.
 
-`kelvost` changes nothing, but the steps that it reports do. A new password locks out the real user, and
-a changed policy counts for everybody who has it. Agree on such steps first, save the old policy, and put
+If the uses of a token are limited, almost every request costs one. `kelvost` then stops, unless you add
+`--spend-uses`. Finding this out takes one use, so a token with a single use is gone afterwards.
+
+The steps that it reports change the server. A new password locks out the real user, and
+a changed policy applies to everybody who has it. Agree on such steps first, save the old policy, and put
 it back afterwards.
 
 ## Documentation

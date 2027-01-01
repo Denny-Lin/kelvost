@@ -44,7 +44,7 @@ engines these are the names of the secrets, never their values. If the token may
 everything, or if a rule allows more than the names tell, the rules stand there too.
 
 **The steps change the server**, although `kelvost` itself does not. A new password locks out the real
-user, and a changed policy counts for everybody who has it. Agree on such steps first, save the old
+user, and a changed policy applies to everybody who has it. Agree on such steps first, save the old
 policy, and put it back afterwards. The policies of an entity, and the policies and members of a group, are
 lists that the server replaces: send those that are there already, too, except what the step says to
 leave out. All members of the group lose what you leave out, until you put it back.
