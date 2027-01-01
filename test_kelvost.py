@@ -1509,6 +1509,42 @@ class Names(unittest.TestCase):
         self.assertEqual((found["answer"], found["steps"][0]["keep"]), ("yes", ["b"]))
         self.assertIn("(send b again, which it has, and leave out freeze", found["steps"][0]["text"])
 
+    def test_a_group_that_has_the_policy_already(self):
+        path = "identity/group/id/g1"
+        group = {"name": "ops", "type": "internal", "policies": ["editor"]}
+        policies = {
+            "mine": rule(path, "read", "update") + SEE_ENTITY + SEE,
+            "editor": rule("sys/policies/acl/*", "create", "update"),
+        }
+        server = Fake(policies, ["mine"], {path: group, **ENTITY})
+        server.me["entity_id"] = "e1"
+        found = kelvost.examine(server)["full_control"]
+        self.assertEqual((found["answer"], found["steps"][0]["policy"]), ("yes", "editor"))
+        self.assertNotIn("leave out", found["steps"][0]["text"])
+
+    def test_which_policies_of_a_group_are_harmless(self):
+        for text, wanted in (
+            ("", True), (rule("kv/data/a", "read"), True), (rule("auth/token/lookup-self", "read"), True),
+            (rule("kv/data/a", "deny"), False), (rule("sys/policies/acl/a", "read"), False),
+            (rule("+/policies/acl/a", "read"), False), ("nonsense {", False),
+            (rule("kv/data/a", "update", more='denied_parameters = { "a" = [] }'), False),
+            (rule("sys/policies/acl/{{identity.entity.metadata.team}}-*", "read"), False),
+        ):
+            path = "identity/group/id/g1"
+            group = {"name": "ops", "type": "internal", "policies": ["b"]}
+            found = self.answer(
+                rule(path, "read", "update") + SEE_ENTITY, {path: group, **ENTITY}, me={"entity_id": "e1"},
+                policies={"b": text},
+            )  # fmt: skip
+            self.assertEqual(found["steps"][0]["keep"], ["b"] if wanted else [], text)
+
+    def test_an_ordinary_role(self):
+        """Its own login gives nothing new, so it is no reason against a "no"."""
+        for path, meta in ("auth/approle/login", {"role_name": "dev"}), ("auth/userpass/login/bob", {}):
+            server = Fake({"mine": rule("kv/data/x", "read")}, ["mine"])
+            server.me.update(path=path, meta=meta)
+            self.assertEqual(kelvost.examine(server)["full_control"]["answer"], "no", path)
+
     def test_its_own_role_without_a_list(self):
         for name in "dev", "+":
             server = Fake(

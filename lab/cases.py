@@ -409,6 +409,17 @@ def own_role_wide(lab):
     })  # fmt: skip
 
 
+def plain_role(lab):
+    lab.good("POST", "auth/approle/role/plain", {
+        "token_policies": ["plain-role"], "bind_secret_id": False, "token_bound_cidrs": ["127.0.0.0/8"],
+    })  # fmt: skip
+
+
+def editors(lab):
+    lab.good("PUT", "sys/policies/acl/editor", {"policy": rule("sys/policies/acl/*", "create", "read", "update")})
+    lab.good("POST", "identity/group", {"name": "editors", "policies": ["editor"]})
+
+
 def frozen(lab):
     lab.good("PUT", "sys/policies/acl/freeze", {
         "policy": rule("sys/*", "deny") + rule("sys/policies/acl/*", "deny") + rule("auth/token/*", "deny"),
@@ -979,6 +990,11 @@ ALL = [
          + rule("sys/storage/raft/snapshot-auto/config", "read", "list") + SEE, blind="same"),
     Case("group-freeze", "a user who may write a group, which has a policy that forbids everything", login="carol",
          text=rule("identity/group/name/frozen", "read", "update") + SEE, setup=frozen, want="yes", blind="same"),
+    Case("group-editor", "a user who may write a group, which has the policy that helps already", login="carol",
+         text=rule("identity/group/name/editors", "read", "update") + SEE, setup=editors, want="yes", blind="same"),
+    Case("plain-role", "an AppRole that may read one secret, as in a CI job", setup=plain_role, approle="plain",
+         text=rule("kv/data/orders", "read") + rule("sys/policies/acl/plain-role", "read")
+         + rule("sys/policies/acl/default", "read"), blind="same"),
     Case("own-role-wide", "it may change the policies of its own AppRole, by a rule with a +", setup=own_role_wide,
          approle="wide", text=rule("auth/approle/role/+/policies", "update") + SEE, want="not certain", blind="same"),
     # Special tokens

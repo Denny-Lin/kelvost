@@ -1775,7 +1775,10 @@ class Search:
 
                     has = in_lower((info or {}).get("policies"))
                     # With these, the token would not have what the next steps count on.
-                    drop = [name for name in has if name not in self.own.policies and not self.harmless(name)]
+                    drop = [
+                        name for name in has
+                        if name not in self.me["identity_policies"] and not self.harmless(name)
+                    ]  # fmt: skip
 
                     def make(
                         policy, path=path, found=found, called=called, data=data, unsure=unsure,
@@ -1786,8 +1789,9 @@ class Search:
                             text += f" and the policy {policy} to its policies"
                             keep = [name for name in has if name not in drop and name != policy]
                             hints = [f"send {' and '.join(keep)} again, which it has"] if keep else []
-                            if drop:
-                                hints.append(f"leave out {' and '.join(drop)}, which may forbid something")
+                            out = [name for name in drop if name != policy]
+                            if out:
+                                hints.append(f"leave out {' and '.join(out)}, which may forbid something")
                             if hints:  # the server replaces the whole list
                                 text += f" ({', and '.join(hints)})"
                         return Step(
@@ -1801,8 +1805,8 @@ class Search:
 
     def harmless(self, name):
         """Whether a policy surely takes nothing away that leads further."""
-        rights = self.policy(name)
-        return rights is not None and not rights.vague and not any(
+        rights = self.policy(name, True)
+        return rights is not None and not rights.vague and not rights.unfilled and not any(
             rule.denies or rule.allowed or rule.denied or rule.required or rule.wrap or rule.extra
             or any(overlap(pattern, top) for top in ("sys/*", "auth/*", "identity/*"))
             for pattern, rule in rights.rules.items() if not pattern.startswith(ABOUT_ITSELF)
@@ -2111,6 +2115,8 @@ class Search:
                 new = creates(info or {}, self.server.tuned.get(mount))
                 yield Way(Choice(), make, "clean", new, default, avoid)
                 return
+        if info is None and not needs:
+            return  # its own login, which gives what it has already
         if info is None:
             self.doubt(f"it can log in with the AppRole {role} at {mount[:-1]}{only_if}, but not see its rights")
             return

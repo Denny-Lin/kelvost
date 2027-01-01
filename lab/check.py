@@ -106,6 +106,9 @@ def execute(lab, steps, token, case):
             do(step["path"], {"policies": [policy], "member_entity_ids": [entity], **more})
         elif kind == "join_group":
             more = {"policies": [*step["keep"], policy]} if step["sets"] else {}
+            left_out = re.search(r"leave out (.*), which may", step["text"])
+            if left_out and policy in left_out[1].split(" and "):
+                raise RuntimeError("the step says to add a policy and to leave it out")
             do(step["path"], {"member_entity_ids": [entity], **more})
         elif kind == "write_user":
             data = {"password": "pw", step["parameter"]: [policy], **in_entry}

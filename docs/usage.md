@@ -31,6 +31,10 @@ It is never an option, because other users of the computer could then see it.
   found no steps, but there is something that it could not see or does not follow.
 - `no`: it sees all rights of the token, and none of them leads there in a way that it knows.
 
+A policy that "allows everything" has all rights, `sudo` too, on `path "*"`. This is not always enough: a
+more exact rule in another policy of the token counts before it. Then name that path in your policy, too,
+and if that rule has `allowed_parameters`, name the same parameters with `[]`.
+
 Below each step stand the rights that it takes. A step can be done with another token than the one
 before; then it says with which.
 
@@ -43,7 +47,7 @@ everything, or if a rule allows more than the names tell, the rules stand there 
 user, and a changed policy counts for everybody who has it. Agree on such steps first, save the old
 policy, and put it back afterwards. The policies of an entity, and the policies and members of a group, are
 lists that the server replaces: send those that are there already, too, except what the step says to
-leave out.
+leave out. All members of the group lose what you leave out, until you put it back.
 
 The program ends with 0 if it could give an answer, whatever the answer is, with 1 if not (also if the
 address cannot be used), with 2 if the options are wrong, and with 130 after Ctrl+C.
