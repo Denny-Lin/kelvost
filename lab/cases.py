@@ -338,6 +338,14 @@ def star_as_team(lab):
     lab.good("POST", "auth/token/roles/of-the-team", {"allowed_policies": ["of-the-team"]})
 
 
+def upper_policy(lab):
+    """Some servers keep this name as it is."""
+    lab.good("PUT", "sys/policies/acl/from-entity", {
+        "policy": rule("sys/policies/acl/from-entity", "read", "update"),
+    })  # fmt: skip
+    lab.good("POST", "identity/entity/name/carol", {"policies": ["From-Entity"]})
+
+
 def tied_entity(lab):
     lab.good("PUT", "sys/policies/acl/limits", {
         "policy": rule("sys/policies/acl/*", "deny") + rule("sys/policies/acl/tied-by-alias", "read")
@@ -889,7 +897,10 @@ ALL = [
     Case("star-as-team", "a policy with the team of the user in a rule, and the team is a star",
          text=rule("auth/token/create/of-the-team", "update") + rule("auth/token/roles/of-the-team", "read")
          + rule("auth/token/roles", "list") + rule("identity/entity/id/*", "read") + SEE,
-         login="carol", setup=star_as_team, want="star", blind="same"),
+         login="carol", setup=star_as_team, want="star", blind="same",
+         taken=lambda facts: facts["bao"] and facts["version"] < (2, 6)),
+    Case("upper-entity", "an entity whose policy has its name in upper case", login="carol",
+         text=SEE + rule("sys/policies/acl/from-entity", "read"), setup=upper_policy, want="yes", blind="same"),
     Case("new-user-slash", "it may write a user, by a rule with a slash at the end",
          text=rule("auth/userpass/users/new/", "create", "update") + rule("auth/userpass/users", "list")
          + SEE + SEE_MFA, blind="same"),

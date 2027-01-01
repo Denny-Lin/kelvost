@@ -1254,6 +1254,44 @@ class Names(unittest.TestCase):
             self.assertEqual(result["answer"], wanted)
         self.assertEqual(result["steps"], None)
 
+    def test_an_entry_twice(self):
+        """Servers treat this in different ways, so it says that it does not understand the policy."""
+        text = rule("auth/token/create/ops", "update") + rule("auth/token/roles/ops", "read") + SEE
+        for entry in (
+            'path "sys/policies/acl/*" { capabilities = ["update"] capabilities = ["read"] }',
+            'path "sys/policies/acl/*" { capabilities = ["deny"] capabilities = ["update"] }',
+            '{"path": {"sys/policies/acl/*": {"capabilities": ["update"]}, "sys/policies/acl/*": {}}}',
+        ):
+            server = Fake(
+                {"mine": text, "ops": entry}, ["mine"], {"auth/token/roles/ops": {"allowed_policies": ["ops"]}}
+            )
+            self.assertEqual(kelvost.examine(server)["full_control"]["answer"], "not certain", entry)
+        twice = rule("sys/policies/acl/ops", "update") + rule("sys/policies/acl/ops", "read")
+        server = Fake({"mine": text, "ops": twice}, ["mine"], {"auth/token/roles/ops": {"allowed_policies": ["ops"]}})
+        self.assertEqual(kelvost.examine(server)["full_control"]["answer"], "yes")
+
+    def test_a_policy_of_the_entity_in_upper_case(self):
+        own = {"policies": ["default"], "identity_policies": ["Ops "], "entity_id": "e1"}
+        server = Fake({"default": SEE, "ops": rule("sys/policies/acl/ops", "update", "read")}, ["default", "ops"])
+        server.me.update(own)
+        self.assertEqual(kelvost.examine(server)["full_control"]["answer"], "yes")
+
+    def test_a_name_with_an_at_sign(self):
+        """A rule may have one, but no such user or role can be made. If there is one, it counts."""
+        for path in "auth/userpass/users/svc@corp", "auth/approle/role/svc@corp", "auth/token/roles/svc@corp":
+            text = rule(path, "create", "update", "read") + rule("auth/token/create/svc@corp", "update")
+            folder = path.rpartition("/")[0]
+            text += rule(folder, "list")
+            for plugin, version in ("vault", "2.2.2"), ("bao", "2.7.4"):
+                found = self.answer(text, lists={folder: ["bob"]}, plugin=plugin, version=version)
+                self.assertEqual(found["answer"], "no", path)
+        text = rule("auth/userpass/users/a@b", "create", "update") + rule("auth/userpass/users", "list")
+        self.assertEqual(self.answer(text, plugin="bao", version="2.8.0")["answer"], "not certain")
+        text = rule("auth/userpass/users/*", "update", "read") + rule("auth/userpass/users", "list")
+        reads = {"auth/userpass/users/a@b": {"token_policies": ["admin"]}}
+        found = self.answer(text, reads, {"auth/userpass/users": ["a@b"]})
+        self.assertIn("a@b", str(found["steps"]))
+
     def test_a_space_beside_the_name_of_a_policy(self):
         for allowed, name in ("team-*", "team-1"), ("app*", "app"):
             text = rule(f"sys/policies/acl/{allowed}", "update") + rule(f"sys/policies/acl/{name}", "read")

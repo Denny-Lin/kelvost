@@ -126,8 +126,8 @@ class Server:
         # Whether it changes names to lower case before it checks the rules, also those of AppRoles.
         self.renames = False  # whether it changes parameters to their new names before that
         self.lowers = self.lowers_roles = False
+        self.at_names = False  # whether new users may have a name with @, which OpenBao plans
         self.lowers_identity = False  # the same for the names of entities and groups
-        self.at_names = False  # whether a user can have a name with @
         self.patches = False  # whether a policy can be changed with "patch"
         self.cut = False  # it stopped asking because of a limit of its own
 
@@ -580,13 +580,15 @@ class Entries(list):
 def table(entries):
     """Entries as a dict. In HCL, `a { b = 1 }` may also be a list with one block."""
     if isinstance(entries, list) and not isinstance(entries, Entries):
-        merged = {}
-        for item in entries:
-            merged.update(table(item))
-        return merged
-    if not isinstance(entries, Entries):
+        pairs = [pair for item in entries for pair in table(item).items()]
+    elif isinstance(entries, Entries):
+        pairs = [(key if not labels else (key, *labels), content) for key, labels, content in entries]
+    else:
         raise Unreadable("a block is missing")
-    return {key if not labels else (key, *labels): content for key, labels, content in entries}
+    result = dict(pairs)
+    if len(result) < len(pairs):  # some servers join the two, and some refuse them
+        raise Unreadable("an entry is there twice")
+    return result
 
 
 class Rule:
@@ -1239,8 +1241,10 @@ class Search:
         names.pop("", None)
         if before.startswith("auth/"):
             # Users and roles cannot have every name. A "*" that is not at the end of a rule is only a letter.
-            letters = "[a-zA-Z0-9_.@-]" if self.server.at_names else "[a-zA-Z0-9_.-]"
-            names = [name for name in names if re.fullmatch(rf"(?!\W){letters}*(?<!\W)", name)]
+            letters = "[a-zA-Z0-9_.-]"
+            if self.server.at_names and before.endswith("/users/") and any("@" in name for name in names):
+                self.doubt(f"this version may allow names with @ at {before[:-7]}")
+            names = [name for name in names if name in known or re.fullmatch(rf"(?!\W){letters}*(?<!\W)", name)]
         if holder.own and not holder.rights.complete:
             self.ask_server([before + name + after for name in names])
         return list(names)
@@ -1705,7 +1709,7 @@ class Search:
                     if "policies" in data:
                         choice = Choice()
                     elif info:
-                        choice = Choice(fixed=info.get("policies") or ())
+                        choice = Choice(fixed=in_lower(info.get("policies")))
                     else:
                         self.doubt(f"it can join the group {called}, but not see what it gives")
                         break
@@ -2573,12 +2577,16 @@ def label(names):
     return " and ".join(sorted(names - {"default"} or names)) or "none"
 
 
+def in_lower(names):
+    """Names of policies as the server looks for them."""
+    return list(dict.fromkeys(filter(None, (name.strip().lower() for name in names or ()))))
+
+
 def policies_of(info):
     """The policies that a login gives, from what the server says about a role or user."""
     names = info.get("token_policies") or info.get("policies") or ()
     # A name can be empty, from a comma at the end of the list. The login leaves it out, too.
-    names = {name.strip().lower() for name in names} - {""}
-    return names | (set() if info.get("token_no_default_policy") else {"default"})
+    return {*in_lower(names)} | (set() if info.get("token_no_default_policy") else {"default"})
 
 
 def creates(info, tuned=""):
@@ -2942,7 +2950,8 @@ def examine(server, spend=False):
     entity = known.get("entity_id") or ""
     facts = {
         "entity": entity,
-        "identity_policies": known.get("identity_policies") or [],
+        # Older servers keep the names of an entity's policies as they were sent, and find them anyway.
+        "identity_policies": in_lower(known.get("identity_policies")),
         "names": {"identity.entity.id": entity} if entity else {},
         "blind": "it cannot see all of its own rights",
         "no_recovery_keys": bool(seal.get("recovery_seal")) and not seal.get("n"),
@@ -2968,8 +2977,8 @@ def examine(server, spend=False):
         server.lowers_identity = release >= [2, 1, 2]
     else:
         Rights.either_slash = False
-        server.at_names = True
         server.renames = release >= [2, 7, 4]
+        server.at_names = release > [2, 7, 4]
         server.lowers = release >= [2, 6, 3]
         server.lowers_roles = release >= [2, 7, 2] or [2, 6, 5] <= release < [2, 7]
         server.patches = release >= [2, 6, 1]
@@ -2977,7 +2986,7 @@ def examine(server, spend=False):
     found = re.fullmatch(r"auth/(.+/)login(?:/([^/]+))?", str(known.get("path") or ""))
     who = found and (found[2] or (known.get("meta") or {}).get("role_name"))
     facts["login"] = ("auth/" + found[1], str(who).lower()) if who else (None, None)
-    direct = list(known.get("policies") or ())
+    direct = in_lower(known.get("policies"))
     policies = [*direct, *facts["identity_policies"]]
     batch = known.get("type") == "batch"
     creates_tokens = not batch and not known.get("num_uses")
