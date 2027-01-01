@@ -1839,8 +1839,19 @@ class Network(unittest.TestCase):
             self.assertEqual(len(asked), 0 if wanted else 1)  # the token stays here otherwise
 
     def test_a_handshake_without_end(self):
+        """The server sends a little now and then. One that is silent runs into the timeout of the socket."""
         listener = socket.create_server(("127.0.0.1", 0))
         self.addCleanup(listener.close)
+
+        def serve():
+            link, _ = listener.accept()
+            with link, contextlib.suppress(OSError):
+                link.sendall(b"\x16\x03\x03\x40\x00")  # the start of a long record
+                while True:
+                    link.sendall(b"\x00")
+                    time.sleep(0.05)
+
+        threading.Thread(target=serve, daemon=True).start()
         server = kelvost.Server(f"https://127.0.0.1:{listener.getsockname()[1]}", "t")
         start = time.monotonic()
         with unittest.mock.patch.object(kelvost, "MOST_WAIT", 0.3):
@@ -1898,7 +1909,13 @@ class Network(unittest.TestCase):
             for answer in b"HTTP/1.1 404 x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", b"secret-token\r\n\r\n":
                 link, _ = listener.accept()
                 with link:
-                    seen.append(link.recv(5000))
+                    asked = link.recv(5000)
+                    while asked.startswith(b"POST") and not asked.endswith(b"}"):
+                        more = link.recv(5000)  # Windows drops the answer if something is left unread
+                        if not more:
+                            break
+                        asked += more
+                    seen.append(asked)
                     link.sendall(answer)
 
         threading.Thread(target=serve, daemon=True).start()
