@@ -33,7 +33,7 @@ It is never an option, because other users of the computer could then see it.
 
 A policy that "allows everything" has all rights, `sudo` too, on `path "*"`. This is not always enough: a
 more exact rule in another policy of the token counts before it. Then name that path in your policy, too,
-and if that rule has `allowed_parameters`, name the same parameters with `[]`.
+and if that rule has `allowed_parameters`, name the same parameters with `[]`, and also `"*" = []`.
 
 Below each step stand the rights that it takes. A step can be done with another token than the one
 before; then it says with which.
