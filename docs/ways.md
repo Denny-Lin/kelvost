@@ -52,6 +52,8 @@ that would create them.
 
 Be aware of this:
 
+- If the server hides its version, the answer is never `no`, because versions differ in how they compare
+  paths. If the token cannot read its own entity, the steps over it have a condition.
 - If the server has an audit log, it records all requests except the first one, for the version.
   `kelvost` does not hide.
 - A run can send many requests, about one for each policy, folder, user and role that the token can

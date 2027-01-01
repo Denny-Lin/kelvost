@@ -509,7 +509,10 @@ def lex(text):
             yield "text", found["here"]
         elif found["number"] is not None:
             number = found["number"]
-            yield "number", float(number) if "." in number else short_number(number)
+            try:
+                yield "number", float(number) if "." in number else short_number(number)
+            except ValueError:
+                raise Unreadable("a very long number") from None
         elif found["word"] is not None:
             word = found["word"]
             yield ("number", word == "true") if word in ("true", "false") else ("word", word)
@@ -813,7 +816,7 @@ OLD_POLICIES = {
 
 def not_zero(value):
     """Whether a number or a time such as "0s" is a limit at all."""
-    return bool(value) and not re.fullmatch(r"(0+[a-z]*)+", str(value))
+    return bool(value) and not re.fullmatch(r"0[0a-z]*", str(value))
 
 
 def expired(when):
@@ -857,7 +860,7 @@ def rights_of(text, entity=None):
             extra = None
             if block.get("control_group") or block.get("mfa_methods"):
                 extra = APPROVAL
-            if block.get("expiration"):
+            if block.get("expiration") not in (None, ""):
                 if expired(block["expiration"]):
                     continue  # the server leaves it out
                 extra = f"it is not later than {block['expiration']}"
@@ -1808,6 +1811,12 @@ class Search:
             for _, _, rule in found
         ):
             return True
+        # There, an exact rule hides the one that differs only in a slash at the end.
+        if Rights.either_slash and any(
+            pattern + "/" in rules and gives(pattern, rule) != gives(pattern, rules[pattern + "/"])
+            for pattern, _, rule in found
+        ):
+            return True
         wide = [one for one in found if gives(one[0], one[2]) and (one[0].endswith("*") or is_plus(one[0]))]
         return any(
             gives(pattern, rule) != gives(name, other) and meet(tokens_, more, "x")
@@ -2171,7 +2180,10 @@ class Search:
         return any(
             rule.denies or rule.allowed or rule.denied or rule.required
             or any(
-                other.caps - rule.caps and pattern != name and meet(tokens(pattern), tokens(name), "x")
+                other.caps - rule.caps and pattern != name and (
+                    meet(tokens(pattern), tokens(name), "x")
+                    or (Rights.either_slash and pattern.rstrip("/") == name.rstrip("/"))
+                )
                 for name, other in rules.items()
             )
             for pattern, rule in default.rules.items() if not pattern.startswith(ABOUT_ITSELF)
@@ -2321,7 +2333,7 @@ class Search:
             # the steps before added are not among the own ones.
             others |= self.own.rights if way else holder.rights
             blind = not (way or holder.own) or not self.own.policies.issuperset(hidden)
-        creates = way.creates if way else holder.creates
+        creates = way.creates if way else holder.creates and not (holder.own and not self.me["seen"])
         if blind:
             return (UNSEEN,)
         for path in ("auth/token/create", "auth/token/create-orphan") if creates else ():
@@ -2533,7 +2545,7 @@ class Search:
                 able = [
                     tokens(pattern.lower()) for pattern, rule in holder.rights.rules.items() if "delete" in rule.caps
                 ]
-                for name in sorted(holder.policies | stops):
+                for name in sorted((holder.policies | stops) - {"default"}):  # which no server deletes
                     paths = ["sys/policies/acl/" + name, "sys/policy/" + name]
                     if not isinstance(holder, Several):
                         paths = itertools.chain(paths, (
@@ -3001,6 +3013,7 @@ def examine(server, spend=False):
     known = me or {}
     entity = known.get("entity_id") or ""
     facts = {
+        "seen": me is not None,
         "entity": entity,
         "entity_seen": None,  # False if the server says that there is no such entity
         # Older servers keep the names of an entity's policies as they were sent, and find them anyway.
@@ -3030,7 +3043,7 @@ def examine(server, spend=False):
         server.lowers_identity = release >= [2, 1, 2]
     else:
         Rights.either_slash = False
-        server.renames = release >= [2, 7, 4]
+        server.renames = release >= [2, 7, 4] or not release
         server.at_names = release > [2, 7, 4]
         server.lowers = release >= [2, 6, 3]
         server.lowers_roles = release >= [2, 7, 2] or [2, 6, 5] <= release < [2, 7]
@@ -3041,7 +3054,8 @@ def examine(server, spend=False):
     facts["login"] = ("auth/" + found[1], str(who).lower()) if who else (None, None)
     direct = in_lower(known.get("policies"))
     policies = [*direct, *facts["identity_policies"]]
-    batch = known.get("type") == "batch"
+    # The start of a batch token says what it is, if the token may not look itself up.
+    batch = known.get("type") == "batch" or (me is None and server.token.startswith(("hvb.", "b.")))
     creates_tokens = not batch and not known.get("num_uses")
     search.own = Holder(
         rights, policies, entity=bool(entity), creates=creates_tokens, direct=direct
@@ -3091,11 +3105,33 @@ def examine(server, spend=False):
         search.doubt("this is an Enterprise version, on which kelvost was never tried")
     if not version and steps is None:
         search.doubt("the server hides its version, and versions differ in how they compare paths")
+    if not version and steps:
+        paths = [need["path"] for step in steps for need in step["needs"]]
+        if any(re.match("identity/(group|entity)/name/.*[A-Z]", path) for path in paths):
+            steps[0]["conditions"].append("the server, which hides its version, is older than Vault 2.1.2")
+    if steps and me is None and search.own.creates and any(
+        step["by"] == 0 and need["path"].startswith("auth/token/create")
+        for step in steps for need in step["needs"]
+    ):  # fmt: skip
+        steps[0]["conditions"].append("the given token has no limit on its uses, or it cannot create tokens")
     if steps and server.uses is not None:
-        server.kept = sum(len(step["needs"]) for step in steps)
+        # One more if it is this token that has full control in the end.
+        server.kept = sum(len(step["needs"]) for step in steps if step["by"] == 0)
+        server.kept += steps[-1]["full_control"] == 0
+    elif steps is not None and server.uses is not None:
+        server.kept = 1
+        if server.uses < 1:
+            steps = None
+            search.doubt("it has no uses left, so the server has revoked it")
     found = secrets(search)
     if steps and server.uses is not None:
-        steps[0]["conditions"].append(f"the {server.uses} uses that this token has left are enough")
+        steps[0]["conditions"].append(
+            f"{server.kept} uses of the given token are enough for the steps (it has {server.uses} left)"
+            if server.uses >= server.kept else
+            f"the given token gets more uses: the steps need {server.kept}, and it has {server.uses} left"
+        )  # fmt: skip
+    elif steps is not None and server.uses is not None:
+        search.notes[f"uses that this root token has left: {server.uses}"] = True
     if steps is None:
         verdict = "not certain" if search.reasons else "no"
     else:
@@ -3209,7 +3245,7 @@ def show(report):
             out(f"       if {condition}")
         last = 0 if step["do"] in OWN else step["by"] if step["do"] == "write_policy" else number
     if control["reasons"]:
-        out("  It found no way, but cannot rule it out:")
+        out("  But:" if control["root"] else "  It found no way, but cannot rule it out:")
         for reason in control["reasons"][:12]:
             out(f"    - {reason}")
         if len(control["reasons"]) > 12:

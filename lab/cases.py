@@ -183,7 +183,7 @@ class Case:
             return "yes" if not facts["bao"] and facts["version"] < (2, 0, 1) else "not certain"
         if self.name == "new-user-slash":
             return "yes" if not facts["bao"] and facts["version"] >= (2, 2, 2) else "no"
-        if self.name in ("end-slash", "slash-limits"):
+        if self.name in ("end-slash", "slash-limits", "slash-twin"):
             # Older versions and OpenBao tell the paths with and without a slash apart.
             new = not facts["bao"] and facts["version"] >= (2, 2, 2)
             return self.wanted if new else {"yes": "not certain", "not certain": "no"}[self.wanted]
@@ -379,6 +379,22 @@ def own_role(lab):
         "token_policies": ["own-role"], "bind_secret_id": False, "token_bound_cidrs": ["127.0.0.0/8"],
     })  # fmt: skip
     lab.good("GET", "auth/approle/role/own")
+
+
+def unseen_batch(lab):
+    """An AppRole for batch tokens that may not look themselves up."""
+    lab.good("POST", "auth/approle/role/unseen", {
+        "token_policies": ["unseen-batch"], "bind_secret_id": False, "token_bound_cidrs": ["127.0.0.0/8"],
+        "token_type": "batch", "token_no_default_policy": True,
+    })  # fmt: skip
+
+
+def twin_base(lab):
+    lab.good("PUT", "sys/policies/acl/twin-base", {"policy": rule("auth/token/create", "update")})
+
+
+UNSEEN = (rule("sys/policies/acl/ci-*", "create", "read", "update") + rule("auth/token/create", "update", "sudo")
+          + rule("sys/internal/ui/*", "read"))
 
 
 def batch_role(lab):
@@ -932,7 +948,16 @@ ALL = [
          + rule("auth/approle/role/platform/custom-secret-id", "deny") + SEE + SEE_MFA,
          # OpenBao 2.7.4 looks for bind-secret-ids there, which does not exist.
          blind="same", taken=lambda facts: not (facts["bao"] and facts["version"] == (2, 7, 4))),
+    Case("slash-twin", "another of its policies hides its rule with a slash at the end",
+         text=rule("auth/token/create/", "update", "sudo") + SEE, setup=twin_base, policies=["twin-base"],
+         want="not certain", blind="same",
+         taken=lambda facts: not facts["bao"] and facts["version"] >= (2, 2, 2)),
     # Special tokens
+    Case("unseen-batch", "a batch token that may not look itself up, and so cannot create tokens",
+         text=UNSEEN, setup=unseen_batch, approle="unseen", want="not certain", options=["--spend-uses"]),
+    Case("unseen-uses", "a token with limited uses that may not look itself up",
+         text=UNSEEN, no_default_policy=True, num_uses=500, want="not certain", options=["--spend-uses"],
+         works="POST auth/token/create: 400"),
     Case("no-default", "a token that cannot see anything about itself", policies=["orders"],
          no_default_policy=True, want="not certain", options=["--spend-uses"]),
     Case("no-default-seen", "a token that may read only itself and its policy",

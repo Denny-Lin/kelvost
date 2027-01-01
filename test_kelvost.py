@@ -1343,8 +1343,81 @@ class Names(unittest.TestCase):
         server.folders = {"kv/metadata/": [f"{n}/" for n in range(50)]}
         server.me["num_uses"] = 20
         report = kelvost.examine(server, True)
-        self.assertEqual(server.uses, 1)
-        self.assertIn("the 1 uses", str(report["full_control"]["steps"][0]["conditions"]))
+        self.assertEqual(server.uses, 2)  # one to write the policy, one to use it
+        self.assertIn("(it has 2 left)", str(report["full_control"]["steps"][0]["conditions"]))
+
+    def test_a_root_token_with_few_uses(self):
+        for left, wanted in (3, "yes"), (0, "not certain"):
+            server = Fake({"root": ""}, ["root"])
+            server.me["num_uses"] = 9
+            ask_ = server.ask
+
+            def ask(method, path, body=None):
+                if path == "sys/internal/ui/resultant-acl":
+                    return 200, {"root": True}
+                if server.uses is not None:
+                    server.uses = left
+                return ask_(method, path, body)
+
+            server.ask = ask
+            report = kelvost.examine(server, True)
+            self.assertEqual(report["full_control"]["answer"], wanted)
+            self.assertIn("has left: 3" if left else "no uses left", str(report))
+
+    def test_a_hidden_version_and_a_group_in_upper_case(self):
+        text = rule("identity/group/name/Ops", "read", "update") + SEE_ENTITY
+        group = {"identity/group/name/Ops": {"id": "g", "name": "Ops", "type": "internal", "policies": []}}
+        for version, wanted in ("2.1.1", "yes"), ("2.2.2", "not certain"), ("", "not certain"):
+            found = self.answer(text, {**group, **ENTITY}, policies={"admin": ADMIN}, version=version,
+                                me={"entity_id": "e1"})  # fmt: skip
+            self.assertEqual(found["answer"], wanted, version)
+
+    def test_strange_numbers_in_a_policy(self):
+        self.assertFalse(kelvost.not_zero("0h0m0s"))
+        self.assertTrue(kelvost.not_zero("0" * 60 + "1s"))  # and it does not take for ever
+        rights, _ = kelvost.rights_of('path "a" { capabilities = ["read"] expiration = 0 }')
+        self.assertFalse(rights.rules)
+        with self.assertRaises(kelvost.Unreadable):
+            kelvost.rights_of('path "a" { capabilities = ["read"] comment = ' + "9" * 5000 + " }")
+
+    def test_a_token_that_may_not_look_itself_up(self):
+        """It may be a batch token or have a limit on its uses, and then it cannot create tokens."""
+        text = rule("sys/policies/acl/ci-*", "create", "read", "update") + SEE
+        text += rule("auth/token/create", "update", "sudo")
+        for token, seen, wanted, steps in (
+            ("hvs.x", True, "yes", 2), ("hvs.x", False, "not certain", 2),
+            ("hvb.x", False, "not certain", 0), ("b.x", False, "not certain", 0),
+        ):  # fmt: skip
+            server = Fake({"mine": text}, ["mine"])
+            server.token = token
+            ask_ = server.ask
+
+            def ask(method, path, body=None):
+                if path == "auth/token/lookup-self" and not seen:
+                    return 403, None
+                return ask_(method, path, body)
+
+            server.ask = ask
+            found = kelvost.examine(server, True)["full_control"]
+            self.assertEqual((found["answer"], len(found["steps"] or ())), (wanted, steps), token)
+            self.assertEqual("no limit on its uses" in str(found["steps"]), steps > 0 and not seen)
+
+    def test_a_rule_that_hides_one_with_a_slash(self):
+        for path, more in ("auth/token/create", ""), ("sys/policies/acl/team", rule("auth/token/create", "update")):
+            maker = rule(path + "/", "update", "sudo") + more
+            hides = rule(path, "read" if more else "update")
+            for version, plugin, wanted in (
+                ("2.2.2", "vault", "not certain"), ("1.20.4", "vault", "no"), ("2.7.4", "bao", "no"),
+            ):  # fmt: skip
+                server = Fake(
+                    {"mine": maker + SEE, "base": hides, "team": "", "admin": ADMIN}, ["mine", "base", "team"],
+                    version=version, plugin=plugin,
+                )  # fmt: skip
+                self.assertEqual(kelvost.examine(server)["full_control"]["answer"], wanted, (path, version))
+
+    def test_nobody_deletes_the_policy_default(self):
+        server = Fake({"mine": rule("sys/policies/acl/default", "delete") + SEE, "default": ""}, ["mine", "default"])
+        self.assertEqual(kelvost.examine(server)["full_control"]["answer"], "no")
 
     def test_many_users_in_one_line(self):
         users = "auth/userpass/users"
@@ -1687,6 +1760,13 @@ class Network(unittest.TestCase):
         self.assertEqual(server.ask("GET", "auth/token/lookup-self")[0], 200)
         self.assertEqual(server.ask("GET", "auth/token/lookup-self"), (0, None))
         self.assertEqual((len(asked), server.cut), (1, True))
+
+    def test_a_token_that_keeps_uses(self):
+        server, asked = self.serve([(200, b'{"request_id": "r", "data": {}}')])
+        server.uses, server.kept = 5, 2
+        for name in "abcdef":
+            server.ask("GET", "sys/policies/acl/" + name)
+        self.assertEqual((len(asked), server.uses, server.cut), (3, 2, True))
 
     def test_the_limits(self):
         for name, ask in ("MOST_READS", "read"), ("MOST_LISTS", "names"):
