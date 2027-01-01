@@ -127,6 +127,7 @@ class Server:
         # Whether it changes names to lower case before it checks the rules, also those of AppRoles.
         self.renames = False  # whether it changes parameters to their new names before that
         self.lowers = self.lowers_roles = False
+        self.kept = 0  # uses of the token that it leaves for the steps it found
         self.at_names = False  # whether new users may have a name with @, which OpenBao plans
         self.lowers_identity = False  # the same for the names of entities and groups
         self.patches = False  # whether a policy can be changed with "patch"
@@ -293,7 +294,7 @@ class Server:
         if path in ("sys/seal-status", "sys/wrapping/lookup"):
             del headers["X-Vault-Token"]
         elif self.uses is not None:
-            if self.uses < 1:
+            if self.uses <= self.kept:
                 self.cut = True
                 return 0, None
             self.uses -= 1
@@ -1046,6 +1047,7 @@ class Search:
         self.hides_limits = True
         self.reasons = {}  # why a "no" would not be certain, in order
         self.notes = {}
+        self.joined = {}  # login method: the names there whose groups may give more, and the text about it
         self.maybe = False  # whether ways with conditions count in this round
         self.invented = set(FILL)  # names that only stand for what may be there
         self.limited = {}  # paths where only limits on parameters stand in the way
@@ -1249,7 +1251,9 @@ class Search:
         if before.startswith("auth/"):
             # Users and roles cannot have every name. A "*" that is not at the end of a rule is only a letter.
             letters = "[a-zA-Z0-9_.-]"
-            if self.server.at_names and before.endswith("/users/") and any("@" in name for name in names):
+            if self.server.at_names and before.endswith("/users/") and any(
+                "@" in name and name not in known and self.may_quiet_write(holder, before + name) for name in names
+            ):
                 self.doubt(f"this version may allow names with @ at {before[:-7]}")
             names = [name for name in names if name in known or re.fullmatch(rf"(?!\W){letters}*(?<!\W)", name)]
         if holder.own and not holder.rights.complete:
@@ -1291,6 +1295,10 @@ class Search:
             return True
         rules = [self.own.rights.find(path)[0] for path in (folder.rstrip("/"), folder.rstrip("/") + "/")]
         return bool(self.me.get("texts")) and not any(rule and rule.cut for rule in rules)
+
+    def may_quiet_write(self, holder, path):
+        rule, _ = holder.rights.find(path)
+        return holder.rights.root or bool(rule and rule.caps & {"create", "update"})
 
     def may_quiet(self, cap, path):
         rule, _ = self.own.rights.find(path)
@@ -1810,7 +1818,13 @@ class Search:
 
     def joins(self, name, mount):
         """A user or role that is there already may be in groups, and these give rights too."""
-        self.doubt(f"it can log in as {name} at {mount[:-1]}, whose groups may give it more")
+        names, before = self.joined.setdefault(mount, ({}, []))
+        names[name] = True
+        few = ", ".join(itertools.islice(names, 3)) + (f" and {len(names) - 3} more" * (len(names) > 3))
+        for text in before:
+            self.reasons.pop(text, None)
+        before[:] = [f"it can log in as {few} at {mount[:-1]}, whose groups may give it more"]
+        self.doubt(before[0])
 
     def userpass_ways(self, holder, mount):
         folder = mount + "users"
@@ -2271,14 +2285,16 @@ class Search:
                 for before in "sys/policies/acl/", "sys/policy/":
                     for rule_pattern, rule in writer.rights.rules.items():
                         if rule.caps & set(WRITES):
-                            small = tokens(rule_pattern.lower().rstrip("/"))
-                            path = meet(small, tuple(before) + pattern, word)
+                            small = rule_pattern.lower().rstrip("/")
+                            if small.startswith(before):  # the server removes spaces around the name
+                                small = before + small[len(before) :].strip()
+                            path = meet(tokens(small), tuple(before) + pattern, word)
                             names[path and path[len(before) :].rstrip("/")] = None
         if self.server.patches and any("patch" in rule.caps for rule in writer.rights.rules.values()):
             names.update(dict.fromkeys((*self.listed("sys/policies/acl")[0], *sorted(self.own.policies))))
         fine = [
             name for name in names
-            if name and name == name.lower() and choice.takes(name)
+            if name and name == name.strip().lower() and choice.takes(name)
             and not {"", ".", ".."} & set(name.split("/"))
         ]  # fmt: skip
         return sorted(fine, key=lambda name: name == "default")
@@ -3073,6 +3089,11 @@ def examine(server, spend=False):
         search.doubt("it could not ask for namespaces")
     if enterprise and steps is None:
         search.doubt("this is an Enterprise version, on which kelvost was never tried")
+    if not version and steps is None:
+        search.doubt("the server hides its version, and versions differ in how they compare paths")
+    if steps and server.uses is not None:
+        server.kept = sum(len(step["needs"]) for step in steps)
+    found = secrets(search)
     if steps and server.uses is not None:
         steps[0]["conditions"].append(f"the {server.uses} uses that this token has left are enough")
     if steps is None:
@@ -3091,7 +3112,7 @@ def examine(server, spend=False):
             "steps": steps,
             "reasons": list(search.reasons) if steps is None else [],
         },
-        "secrets": secrets(search),
+        "secrets": found,
         "sees_all_rules": search.own.rights.complete,
         "stopped_early": server.cut,
         "other_tokens": others,

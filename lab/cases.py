@@ -914,7 +914,11 @@ ALL = [
          text=SEE + rule("sys/policies/acl/from-entity", "read"), setup=upper_policy, want="yes", blind="same"),
     Case("merged-entity", "its entity was merged into another one, so the ID that it sees is gone",
          text=rule("identity/entity", "update") + rule("identity/group", "update") + SEE,
-         login="carol", after=merged, want="not certain", blind="same"),
+         login="carol", after=merged, want="not certain", blind="same",
+         works="GET identity/entity/id/"),
+    Case("space-in-rule", "a rule for its own policy with a space at the end",
+         text=rule("sys/policies/acl/space-in-rule ", "update") + rule("sys/policies/acl/space-in-rule", "read")
+         + rule("sys/policies/acl/default", "read"), want="upper", blind="same"),
     Case("new-user-slash", "it may write a user, by a rule with a slash at the end",
          text=rule("auth/userpass/users/new/", "create", "update") + rule("auth/userpass/users", "list")
          + SEE + SEE_MFA, blind="same"),

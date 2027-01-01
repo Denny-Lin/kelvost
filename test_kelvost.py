@@ -1304,6 +1304,67 @@ class Names(unittest.TestCase):
         self.assertIn("4000000000", str(kelvost.rights_of(rule("a", "read", more="expiration = 4000000000"))[0].rules["a"].extra))
         self.assertEqual([kelvost.not_zero(one) for one in ("0", "0h0m", "1h0m", 5, None)], [False, False, True, True, False])
 
+    def test_a_rule_with_a_space_at_the_end(self):
+        """Newer servers never use such a rule, older ones do if the request has the space, too."""
+        for version, plugin, wanted in (
+            ("2.1.1", "vault", "not certain"), ("2.2.2", "vault", "no"), ("2.7.4", "bao", "no"),
+        ):  # fmt: skip
+            for text in (
+                rule("sys/policies/acl/mine ", "update") + SEE,
+                rule("sys/policies/acl/team ", "update") + rule("auth/token/create", "update", "sudo") + SEE,
+            ):
+                server = Fake({"mine": text}, ["mine"], version=version, plugin=plugin)
+                found = kelvost.examine(server)["full_control"]
+                self.assertEqual(found["answer"], wanted, (version, text))
+
+    def test_delete_with_a_space(self):
+        text = rule("sys/policies/acl/mine", "update") + rule("sys/policies/acl/+", "read", "delete")
+        guard = rule("sys/policies/acl/mine", "deny") + rule("sys/policies/acl/1", "deny")
+        found = self.answer(text, policies={"1": guard}, own=("mine", "1"), version="2.1.1")
+        self.assertIn("delete its policy 1", str(found["reasons"]))
+
+    def test_a_hidden_version(self):
+        self.assertEqual(self.answer("", version="2.2.2")["answer"], "no")
+        self.assertEqual(self.answer("", version="")["answer"], "not certain")
+
+    def test_uses_are_left_for_the_steps(self):
+        server = Fake({"mine": rule("sys/policies/acl/mine", "update", "read") + rule("kv/*", "list")}, ["mine"])
+        ask_ = server.ask
+
+        def ask(method, path, body=None):
+            if path not in ("sys/seal-status", "sys/wrapping/lookup") and server.uses is not None:
+                if server.uses <= server.kept:
+                    server.cut = True
+                    return 0, None
+                server.uses -= 1
+            return ask_(method, path, body)
+
+        server.ask = ask
+        server.folders = {"kv/metadata/": [f"{n}/" for n in range(50)]}
+        server.me["num_uses"] = 20
+        report = kelvost.examine(server, True)
+        self.assertEqual(server.uses, 1)
+        self.assertIn("the 1 uses", str(report["full_control"]["steps"][0]["conditions"]))
+
+    def test_many_users_in_one_line(self):
+        users = "auth/userpass/users"
+        text = rule(users + "/+/password", "update") + rule(users + "/*", "read") + rule(users, "list")
+        names = [f"u{n}" for n in range(9)]
+        found = self.answer(text, {f"{users}/{name}": {"token_policies": []} for name in names}, {users: names})
+        about = [one for one in found["reasons"] if "whose groups" in one]
+        self.assertEqual(about, [
+            "it can log in as the user u0, the user u1, the user u2 and 6 more at auth/userpass, "
+            "whose groups may give it more",
+        ])  # fmt: skip
+
+    def test_a_group_with_a_policy_in_upper_case(self):
+        path = "identity/group/id/g1"
+        text = rule(path, "read", "update", more='denied_parameters = { "policies" = [] }') + SEE_ENTITY
+        group = {"name": "g1", "type": "internal", "policies": ["Ops"]}
+        ops = rule("sys/policies/acl/ops", "update")
+        found = self.answer(text, {path: group, **ENTITY}, policies={"ops": ops}, me={"entity_id": "e1"})
+        self.assertEqual(found["answer"], "yes")
+
     def test_an_entry_twice(self):
         """Servers treat this in different ways, so it says that it does not understand the policy."""
         text = rule("auth/token/create/ops", "update") + rule("auth/token/roles/ops", "read") + SEE
