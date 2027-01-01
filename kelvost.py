@@ -1773,22 +1773,40 @@ class Search:
                         self.doubt(f"it can join the group {called}, but not see what it gives")
                         break
 
+                    has = in_lower((info or {}).get("policies"))
+                    # With these, the token would not have what the next steps count on.
+                    drop = [name for name in has if name not in self.own.policies and not self.harmless(name)]
+
                     def make(
                         policy, path=path, found=found, called=called, data=data, unsure=unsure,
-                        has=tuple(map(str, (info or {}).get("policies") or ())),
+                        has=has, drop=drop,
                     ):
                         text = f"add itself to the members of the group {called}"
                         if "policies" in data:
                             text += f" and the policy {policy} to its policies"
-                            if has:  # the server replaces the whole list
-                                text += f" (it has {' and '.join(has)}, send that again)"
+                            keep = [name for name in has if name not in drop and name != policy]
+                            hints = [f"send {' and '.join(keep)} again, which it has"] if keep else []
+                            if drop:
+                                hints.append(f"leave out {' and '.join(drop)}, which may forbid something")
+                            if hints:  # the server replaces the whole list
+                                text += f" ({', and '.join(hints)})"
                         return Step(
                             "join_group", text, found[0], found[1] + unsure, path=path,
                             entity=entity, policy=policy, sets="policies" in data,
+                            keep=[name for name in has if name not in drop and name != policy],
                         )  # fmt: skip
 
                     yield Way(choice, make, "own", self.own.creates)
                     break
+
+    def harmless(self, name):
+        """Whether a policy surely takes nothing away that leads further."""
+        rights = self.policy(name)
+        return rights is not None and not rights.vague and not any(
+            rule.denies or rule.allowed or rule.denied or rule.required or rule.wrap or rule.extra
+            or any(overlap(pattern, top) for top in ("sys/*", "auth/*", "identity/*"))
+            for pattern, rule in rights.rules.items() if not pattern.startswith(ABOUT_ITSELF)
+        )  # fmt: skip
 
     def login(self, mount, known):
         """The conditions of a login with a new or a `known` user or role. None if not now."""
@@ -1965,6 +1983,8 @@ class Search:
         folder = mount + "role"
         listed = self.listed(folder)
         known = dict.fromkeys(listed[0])
+        if self.me["login"][0] == mount:  # the role that gave the token is there, even if no list tells
+            known[self.me["login"][1]] = None
         ends = ("", "/secret-id", "/custom-secret-id", "/policies", "/role-id")
         for after in ends:
             known.update(dict.fromkeys(self.fill(holder, folder + "/", after, listed[0])))
@@ -2199,8 +2219,9 @@ class Search:
             return [frozenset(names) for names in dict.fromkeys(map(frozenset, sets)) if names]
         if not all_of_them and (way.choice.allowed is None or way.choice.globs):
             step = way.make("NAME")
+            needs = f", if {' and '.join(step.conditions)}" if step.conditions else ""
             self.doubt(
-                f"it can {step.text} ({step.needs[0].path}), but not see which policies there are: "
+                f"it can {step.text} ({step.needs[0].path}){needs}, but not see which policies there are: "
                 + ("try likely names that the role allows" if way.choice.globs else "try likely names")
             )
         return [frozenset({name}) for name in sorted(known)]
@@ -2535,10 +2556,10 @@ class Search:
                         f"it can write to {pattern}, and with it change which type of token a login gives"
                     )
                 if {"read", "sudo"} <= rule.caps and meet(tokens(pattern), tokens("sys/raw/*"), "x"):
-                    self.doubt(f"it can read {pattern}, which holds the data of the whole server")
-                if "read" in rule.caps and meet(tokens(pattern), tokens("sys/storage/raft/snapshot"), "x"):
-                    self.doubt(f"it can read {pattern}, a copy of all data, encrypted with the keys of the server")
-                if "read" in rule.caps and meet(tokens(pattern), tokens("identity/oidc/token/+"), "x"):
+                    self.doubt(f"with {pattern} it can read the data of the whole server, as it is stored")
+                if "read" in rule.caps and overlap(pattern, "sys/storage/raft/snapshot"):
+                    self.doubt(f"with {pattern} it can read a copy of all data, encrypted with the keys of the server")
+                if "read" in rule.caps and overlap(pattern, "identity/oidc/token/+"):
                     self.doubt(f"it can get a signed token with {pattern}, which a login method may accept")
                 if "delete" in rule.caps and self.forbidden(holder) and any(
                     meet(tokens(pattern), tokens(top), "x")

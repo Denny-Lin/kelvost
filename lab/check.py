@@ -105,10 +105,7 @@ def execute(lab, steps, token, case):
             more = {"name": "taken"} if step["path"] == "identity/group" else {}
             do(step["path"], {"policies": [policy], "member_entity_ids": [entity], **more})
         elif kind == "join_group":
-            more = {}
-            if step["sets"]:
-                old = lab.good("GET", step["path"])["data"]["policies"] or []
-                more = {"policies": [*old, policy]}
+            more = {"policies": [*step["keep"], policy]} if step["sets"] else {}
             do(step["path"], {"member_entity_ids": [entity], **more})
         elif kind == "write_user":
             data = {"password": "pw", step["parameter"]: [policy], **in_entry}
@@ -205,6 +202,8 @@ def attack(lab, token, case):
             return status in good
 
         body = {"policy": everything(lab)}
+        if do("sys/raw/core/keyring", method="GET") or do("sys/storage/raft/snapshot", method="GET"):
+            return True
         for name in [*policies, "new", "team-payments-new", "team/new"]:
             for path in f"sys/policies/acl/{name}", f"sys/policy/{name}":
                 for spelled in (

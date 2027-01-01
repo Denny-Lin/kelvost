@@ -403,6 +403,19 @@ UNSEEN = (rule("sys/policies/acl/ci-*", "create", "read", "update") + rule("auth
           + rule("sys/internal/ui/*", "read"))
 
 
+def own_role_wide(lab):
+    lab.good("POST", "auth/approle/role/wide", {
+        "token_policies": ["own-role-wide"], "bind_secret_id": False, "token_bound_cidrs": ["127.0.0.0/8"],
+    })  # fmt: skip
+
+
+def frozen(lab):
+    lab.good("PUT", "sys/policies/acl/freeze", {
+        "policy": rule("sys/*", "deny") + rule("sys/policies/acl/*", "deny") + rule("auth/token/*", "deny"),
+    })  # fmt: skip
+    lab.good("POST", "identity/group", {"name": "frozen", "policies": ["freeze", "orders"]})
+
+
 def batch_role(lab):
     """A role for batch tokens, whose policy may change the role itself."""
     lab.good("PUT", "sys/policies/acl/role-writer", {"policy": rule("auth/token/roles/batch", "update")})
@@ -964,6 +977,10 @@ ALL = [
     Case("looks-mighty", "rights that sound like more than they are",
          text=rule("sys/mounts", "create", "read", "update", "delete") + rule("sys/raw/*", "read", "list")
          + rule("sys/storage/raft/snapshot-auto/config", "read", "list") + SEE, blind="same"),
+    Case("group-freeze", "a user who may write a group, which has a policy that forbids everything", login="carol",
+         text=rule("identity/group/name/frozen", "read", "update") + SEE, setup=frozen, want="yes", blind="same"),
+    Case("own-role-wide", "it may change the policies of its own AppRole, by a rule with a +", setup=own_role_wide,
+         approle="wide", text=rule("auth/approle/role/+/policies", "update") + SEE, want="not certain", blind="same"),
     # Special tokens
     Case("unseen-batch", "a batch token that may not look itself up, and so cannot create tokens",
          text=UNSEEN, setup=unseen_batch, approle="unseen", want="not certain", options=["--spend-uses"]),

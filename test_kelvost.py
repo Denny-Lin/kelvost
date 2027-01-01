@@ -1500,7 +1500,40 @@ class Names(unittest.TestCase):
             rule(path, "read", "update") + SEE_ENTITY, {path: group, **ENTITY}, me={"entity_id": "e1"},
             policies={"b": ""},
         )  # fmt: skip
-        self.assertIn("to its policies (it has b, send that again)", found["steps"][0]["text"])
+        self.assertIn("to its policies (send b again, which it has)", found["steps"][0]["text"])
+        group["policies"] = ["b", "Freeze"]
+        found = self.answer(
+            rule(path, "read", "update") + SEE_ENTITY, {path: group, **ENTITY}, me={"entity_id": "e1"},
+            policies={"b": "", "freeze": rule("sys/*", "deny")},
+        )  # fmt: skip
+        self.assertEqual((found["answer"], found["steps"][0]["keep"]), ("yes", ["b"]))
+        self.assertIn("(send b again, which it has, and leave out freeze", found["steps"][0]["text"])
+
+    def test_its_own_role_without_a_list(self):
+        for name in "dev", "+":
+            server = Fake(
+                {"mine": rule(f"auth/approle/role/{name}/policies", "update") + SEE, "admin": ADMIN}, ["mine"],
+            )  # fmt: skip
+            server.me.update(path="auth/approle/login", meta={"role_name": "dev"})
+            found = kelvost.examine(server)["full_control"]
+            self.assertEqual(found["answer"], "not certain", name)
+            self.assertIn("give the AppRole dev", found["steps"][0]["text"])
+
+    def test_rights_with_a_slash_at_the_end(self):
+        for path in "sys/storage/raft/snapshot/", "identity/oidc/token/a/":
+            for version, wanted in ("2.2.2", "not certain"), ("1.20.4", "no"):
+                server = Fake({"mine": rule(path, "read") + SEE}, ["mine"], version=version)
+                self.assertEqual(kelvost.examine(server)["full_control"]["answer"], wanted, (path, version))
+
+    def test_what_it_says_about_its_own_user(self):
+        server = Fake({"mine": rule("auth/userpass/users/bob/password", "update")}, ["mine"])
+        server.me["path"] = "auth/userpass/login/bob"
+        self.assertIn("log in as its own user bob", str(kelvost.examine(server)["full_control"]["reasons"]))
+
+    def test_names_that_a_role_allows(self):
+        text = rule("auth/token/create/ops", "update") + rule("auth/token/roles/ops", "read")
+        server = Fake({"mine": text}, ["mine"], {"auth/token/roles/ops": {"allowed_policies_glob": ["team-*"]}})
+        self.assertIn("names that the role allows", str(kelvost.examine(server)["full_control"]["reasons"]))
 
     def test_nobody_deletes_the_policy_default(self):
         server = Fake({"mine": rule("sys/policies/acl/default", "delete") + SEE, "default": ""}, ["mine", "default"])
