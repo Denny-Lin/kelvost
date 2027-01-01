@@ -724,7 +724,7 @@ class Rights:
     def may_lack(self, cap, path):
         """Whether a policy that it cannot see may take this right away."""
         return path not in self.rules and any(
-            cap not in caps and rule_matches(pattern, path) for pattern, caps in self.narrow.items()
+            cap not in caps and applies(pattern, path) for pattern, caps in self.narrow.items()
         )
 
     def upper_denies(self, path):
@@ -761,7 +761,7 @@ class Rights:
             ):
                 if not rule_matches(pattern, path):
                     return found, False
-        return found, not any(rule_matches(pattern, path) for pattern in self.vague)
+        return found, not any(applies(pattern, path) for pattern in self.vague)
 
 
 @functools.lru_cache(maxsize=64)
@@ -784,6 +784,28 @@ def rule_matches(pattern, path):
             continue
         return False
     return True
+
+
+def other_form(pattern):
+    """An exact rule with the slash at the end that it does not have, or without it."""
+    return pattern[:-1] if pattern.endswith("/") else pattern + "/"
+
+
+def applies(pattern, path):
+    """Like rule_matches, but on a server that takes an exact rule also for the other form."""
+    return rule_matches(pattern, path) or (
+        Rights.either_slash and not pattern.endswith("*") and not is_plus(pattern) and other_form(pattern) == path
+    )
+
+
+def overlap(one, two):
+    """Whether there is a path for which both rules may count."""
+    forms = [(one, two)]
+    if Rights.either_slash:
+        for rule, other in (one, two), (two, one):
+            if not rule.endswith("*") and not is_plus(rule):
+                forms.append((other_form(rule), other))
+    return any(meet(tokens(rule), tokens(other), "x") is not None for rule, other in forms)
 
 
 def priority(pattern):
@@ -1752,11 +1774,14 @@ class Search:
                         break
 
                     def make(
-                        policy, path=path, found=found, called=called, data=data, unsure=unsure
+                        policy, path=path, found=found, called=called, data=data, unsure=unsure,
+                        has=tuple(map(str, (info or {}).get("policies") or ())),
                     ):
                         text = f"add itself to the members of the group {called}"
                         if "policies" in data:
                             text += f" and the policy {policy} to its policies"
+                            if has:  # the server replaces the whole list
+                                text += f" (it has {' and '.join(has)}, send that again)"
                         return Step(
                             "join_group", text, found[0], found[1] + unsure, path=path,
                             entity=entity, policy=policy, sets="policies" in data,
@@ -1801,27 +1826,27 @@ class Search:
             return rule.caps & (strong | more)
 
         found = [
-            (pattern, tokens(pattern), rule) for pattern, rule in rules.items()
+            (pattern, rule) for pattern, rule in rules.items()
             if any(meet(tokens(pattern), tokens(top), "x") for top in ("sys/*", "auth/*", "identity/*"))
             and not pattern.startswith(ABOUT_ITSELF)
         ]  # fmt: skip
         if any(
             rule.caps & strong
             and (rule.allowed or rule.denied or rule.required or rule.wrap or rule.extra)
-            for _, _, rule in found
+            for _, rule in found
         ):
             return True
         # There, an exact rule hides the one that differs only in a slash at the end.
         if Rights.either_slash and any(
             pattern + "/" in rules and gives(pattern, rule) != gives(pattern, rules[pattern + "/"])
-            for pattern, _, rule in found
+            for pattern, rule in found
         ):
             return True
-        wide = [one for one in found if gives(one[0], one[2]) and (one[0].endswith("*") or is_plus(one[0]))]
+        wide = [one for one in found if gives(*one) and (one[0].endswith("*") or is_plus(one[0]))]
         return any(
-            gives(pattern, rule) != gives(name, other) and meet(tokens_, more, "x")
-            for pattern, tokens_, rule in wide
-            for name, more, other in found
+            gives(pattern, rule) != gives(name, other) and overlap(pattern, name)
+            for pattern, rule in wide
+            for name, other in found
             if name != pattern
         )
 
@@ -1924,7 +1949,8 @@ class Search:
                 if user in self.invented and user not in listed[0]:
                     text = f"it can change passwords at {mount[:-1]}, but not see which users exist"
                 else:
-                    text = f"it can log in as the user {user} at {mount[:-1]}, but not see its rights"
+                    whose = "its own user" if user == myself else "the user"
+                    text = f"it can log in as {whose} {user} at {mount[:-1]}, but not see its rights"
                 self.doubt(text)
                 continue
 
@@ -1975,6 +2001,8 @@ class Search:
 
     def approle_in(self, holder, mount, role, listed):
         """Log in with an AppRole that exists already."""
+        who = f"the AppRole {role}" if role not in self.invented or role in listed[0] else "an AppRole"
+        unknown = []  # what it cannot find out, but needs to log in
         path = f"{mount}role/{role}"
         info = self.look(path)
         if info is False and role in self.invented and not listed[1]:
@@ -2002,14 +2030,14 @@ class Search:
                     break
             else:
                 if self.can(holder, ("update", path + "/bind-secret-id", {"bind_secret_id": False})):
-                    self.doubt(f"it can change if the AppRole {role} at {mount[:-1]} needs a secret ID")
+                    self.doubt(f"it can change if {who} at {mount[:-1]} needs a secret ID")
                 if self.me["login"] != (mount, role):
                     if info is None and any(
                         self.can(holder, (cap, path + "/role-id", data))
                         for cap, data in (("read", None), ("update", {"role_id": ANY}))
                     ):
                         self.doubt(
-                            f"it can get the role ID of the AppRole {role} at {mount[:-1]}, but not "
+                            f"it can get the role ID of {who} at {mount[:-1]}, but not "
                             "see if that is enough to log in"
                         )
                     return
@@ -2017,6 +2045,7 @@ class Search:
                     self.waiting = True
                     return
                 conditions.append(f"you know the secret ID of {role}")
+                unknown += conditions[-1:]
         for cap, data in ("read", None), ("update", {"role_id": ANY}):
             found = self.can(holder, (cap, path + "/role-id", data))
             if found:
@@ -2032,14 +2061,16 @@ class Search:
                 self.waiting = True
                 return
             conditions.append(f"it knows the role ID of {role}")
+            unknown += conditions[-1:]
         login = self.login(mount, True)
         if login is None:
             return
         conditions += login + (limits_of(info) if info else [f"the AppRole {role} exists, without a limit"])
         if info and info.get("secret_id_bound_cidrs"):
             conditions.append("it connects from " + " or ".join(map(str, info["secret_id_bound_cidrs"])))
+        only_if = f" (if {' and '.join(unknown)})" if unknown else ""
         if self.me["login"] != (mount, role) and (role not in self.invented or role in listed[0]):
-            self.joins(f"the AppRole {role}", mount)
+            self.joins(f"the AppRole {role}{only_if}", mount)
         if role in self.invented and role not in listed[0] and info is None:
             self.doubt(f"it can use the AppRoles at {mount[:-1]}, but not see which there are")
             return
@@ -2061,7 +2092,7 @@ class Search:
                 yield Way(Choice(), make, "clean", new, default, avoid)
                 return
         if info is None:
-            self.doubt(f"it can log in with the AppRole {role} at {mount[:-1]}, but not see its rights")
+            self.doubt(f"it can log in with the AppRole {role} at {mount[:-1]}{only_if}, but not see its rights")
             return
 
         def make(name):
@@ -2167,7 +2198,11 @@ class Search:
             sets += [known - strict]
             return [frozenset(names) for names in dict.fromkeys(map(frozenset, sets)) if names]
         if not all_of_them and (way.choice.allowed is None or way.choice.globs):
-            self.doubt("it can give itself policies, but not see which there are")
+            step = way.make("NAME")
+            self.doubt(
+                f"it can {step.text} ({step.needs[0].path}), but not see which policies there are: "
+                + ("try likely names that the role allows" if way.choice.globs else "try likely names")
+            )
         return [frozenset({name}) for name in sorted(known)]
 
     @functools.lru_cache(maxsize=None)
@@ -2180,10 +2215,7 @@ class Search:
         return any(
             rule.denies or rule.allowed or rule.denied or rule.required
             or any(
-                other.caps - rule.caps and pattern != name and (
-                    meet(tokens(pattern), tokens(name), "x")
-                    or (Rights.either_slash and pattern.rstrip("/") == name.rstrip("/"))
-                )
+                other.caps - rule.caps and pattern != name and overlap(pattern, name)
                 for name, other in rules.items()
             )
             for pattern, rule in default.rules.items() if not pattern.startswith(ABOUT_ITSELF)
@@ -2333,13 +2365,13 @@ class Search:
             # the steps before added are not among the own ones.
             others |= self.own.rights if way else holder.rights
             blind = not (way or holder.own) or not self.own.policies.issuperset(hidden)
-        creates = way.creates if way else holder.creates and not (holder.own and not self.me["seen"])
+        creates = way.creates if way else holder.creates
         if blind:
             return (UNSEEN,)
         for path in ("auth/token/create", "auth/token/create-orphan") if creates else ():
             rule, certain = others.find(path)
             if rule is None:
-                certain = not any(rule_matches(pattern, path) for pattern in others.vague)
+                certain = not any(applies(pattern, path) for pattern in others.vague)
             if certain and not (rule and (rule.denies or rule.denied or rule.wrap or rule.extra)):
                 return ()
         # The same goes for limits on the parameters, and for a wrapped answer.
@@ -2502,11 +2534,11 @@ class Search:
                     self.doubt(
                         f"it can write to {pattern}, and with it change which type of token a login gives"
                     )
-                if "read" in rule.caps and any(
-                    meet(tokens(pattern), tokens(path), "x") for path in TELLING
-                ):
+                if {"read", "sudo"} <= rule.caps and meet(tokens(pattern), tokens("sys/raw/*"), "x"):
                     self.doubt(f"it can read {pattern}, which holds the data of the whole server")
-                if "read" in rule.caps and meet(tokens(pattern), tokens("identity/oidc/token/*"), "x"):
+                if "read" in rule.caps and meet(tokens(pattern), tokens("sys/storage/raft/snapshot"), "x"):
+                    self.doubt(f"it can read {pattern}, a copy of all data, encrypted with the keys of the server")
+                if "read" in rule.caps and meet(tokens(pattern), tokens("identity/oidc/token/+"), "x"):
                     self.doubt(f"it can get a signed token with {pattern}, which a login method may accept")
                 if "delete" in rule.caps and self.forbidden(holder) and any(
                     meet(tokens(pattern), tokens(top), "x")
@@ -2613,12 +2645,11 @@ class Search:
 HARMLESS = (
     "auth/token/*", "auth/+/login*", "sys/policies/*", "sys/policy/*", "sys/capabilities*", "sys/internal/*", "sys/leases*", "sys/renew*",
     "sys/revoke*", "sys/wrapping/*", "sys/tools/*", "sys/control-group/request*", "sys/seal*",
-    "sys/step-down*", "sys/metrics*", "sys/quotas/*", "sys/rotate*", "sys/mounts/*", "sys/locked-users/*",
+    "sys/step-down*", "sys/metrics*", "sys/quotas/*", "sys/rotate*", "sys/mounts*", "sys/locked-users/*",
     "sys/config/ui*", "sys/config/cors*", "sys/events/*", "identity/lookup/*",
     "identity/oidc/provider/*", "identity/oidc/token/*",
 )  # fmt: skip
 SENSITIVE = ("sys/*", "auth/*", "identity/*", "agent-registry/*")
-TELLING = ("sys/raw/*", "sys/storage/raft/snapshot*")
 
 
 def without_default(where, found):
@@ -3013,7 +3044,6 @@ def examine(server, spend=False):
     known = me or {}
     entity = known.get("entity_id") or ""
     facts = {
-        "seen": me is not None,
         "entity": entity,
         "entity_seen": None,  # False if the server says that there is no such entity
         # Older servers keep the names of an entity's policies as they were sent, and find them anyway.
@@ -3105,19 +3135,23 @@ def examine(server, spend=False):
         search.doubt("this is an Enterprise version, on which kelvost was never tried")
     if not version and steps is None:
         search.doubt("the server hides its version, and versions differ in how they compare paths")
-    if not version and steps:
+    if not version and steps and product != "OpenBao":
         paths = [need["path"] for step in steps for need in step["needs"]]
         if any(re.match("identity/(group|entity)/name/.*[A-Z]", path) for path in paths):
             steps[0]["conditions"].append("the server, which hides its version, is older than Vault 2.1.2")
-    if steps and me is None and search.own.creates and any(
-        step["by"] == 0 and need["path"].startswith("auth/token/create")
-        for step in steps for need in step["needs"]
-    ):  # fmt: skip
-        steps[0]["conditions"].append("the given token has no limit on its uses, or it cannot create tokens")
+    asked = {  # one request may need two rights
+        (number, need["path"]) for number, step in enumerate(steps or ()) if step["by"] == 0
+        for need in step["needs"]
+    }  # fmt: skip
+    if asked and me is None and not batch:
+        steps[0]["conditions"].append(
+            "the given token has no limit on its uses (with one, it cannot create tokens)"
+            if any(path.startswith("auth/token/create") for _, path in asked) else
+            "the given token has enough uses left, if they are limited"
+        )  # fmt: skip
     if steps and server.uses is not None:
         # One more if it is this token that has full control in the end.
-        server.kept = sum(len(step["needs"]) for step in steps if step["by"] == 0)
-        server.kept += steps[-1]["full_control"] == 0
+        server.kept = len(asked) + (steps[-1]["full_control"] == 0)
     elif steps is not None and server.uses is not None:
         server.kept = 1
         if server.uses < 1:
@@ -3128,7 +3162,7 @@ def examine(server, spend=False):
         steps[0]["conditions"].append(
             f"{server.kept} uses of the given token are enough for the steps (it has {server.uses} left)"
             if server.uses >= server.kept else
-            f"the given token gets more uses: the steps need {server.kept}, and it has {server.uses} left"
+            f"there is another token like it: the steps need {server.kept} uses, and it has {server.uses} left"
         )  # fmt: skip
     elif steps is not None and server.uses is not None:
         search.notes[f"uses that this root token has left: {server.uses}"] = True

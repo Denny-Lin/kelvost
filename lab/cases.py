@@ -389,6 +389,12 @@ def unseen_batch(lab):
     })  # fmt: skip
 
 
+def plus_base(lab):
+    lab.good("PUT", "sys/policies/acl/plus-base", {
+        "policy": rule("auth/token/create/", "update") + rule("auth/token/create-orphan/", "read"),
+    })  # fmt: skip
+
+
 def twin_base(lab):
     lab.good("PUT", "sys/policies/acl/twin-base", {"policy": rule("auth/token/create", "update")})
 
@@ -952,6 +958,12 @@ ALL = [
          text=rule("auth/token/create/", "update", "sudo") + SEE, setup=twin_base, policies=["twin-base"],
          want="not certain", blind="same",
          taken=lambda facts: not facts["bao"] and facts["version"] >= (2, 2, 2)),
+    Case("slash-plus", "another of its policies hides its wider rule with two that have a slash at the end",
+         text=rule("auth/token/+", "update", "sudo") + SEE, setup=plus_base, policies=["plus-base"],
+         want="yes", blind="same"),
+    Case("looks-mighty", "rights that sound like more than they are",
+         text=rule("sys/mounts", "create", "read", "update", "delete") + rule("sys/raw/*", "read", "list")
+         + rule("sys/storage/raft/snapshot-auto/config", "read", "list") + SEE, blind="same"),
     # Special tokens
     Case("unseen-batch", "a batch token that may not look itself up, and so cannot create tokens",
          text=UNSEEN, setup=unseen_batch, approle="unseen", want="not certain", options=["--spend-uses"]),

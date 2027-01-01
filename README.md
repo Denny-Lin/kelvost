@@ -18,7 +18,8 @@ radius of a leaked token.
 ## Features
 
 - Follows several steps, such as resetting the password of a user who may write policies
-- Keeps "no" apart from "not certain": if it could not see something, it says so
+- Keeps "no" apart from "not certain": if it could not see something, it says so. OpenBao, and
+  Vault before 1.21, hide some rules from a token. There you get "no" only if it may read its own policies
 - Only sends requests that read: it creates no credentials and never asks for the value of a secret
 - Tried on real Vault and OpenBao servers: a test carries out the steps that it reports, and tries to
   break in where it says "no"

@@ -1343,6 +1343,7 @@ class Names(unittest.TestCase):
         server.folders = {"kv/metadata/": [f"{n}/" for n in range(50)]}
         server.me["num_uses"] = 20
         report = kelvost.examine(server, True)
+        self.assertIn("2 uses of the given token are enough", str(report["full_control"]["steps"][0]["conditions"]))
         self.assertEqual(server.uses, 2)  # one to write the policy, one to use it
         self.assertIn("(it has 2 left)", str(report["full_control"]["steps"][0]["conditions"]))
 
@@ -1363,6 +1364,24 @@ class Names(unittest.TestCase):
             report = kelvost.examine(server, True)
             self.assertEqual(report["full_control"]["answer"], wanted)
             self.assertIn("has left: 3" if left else "no uses left", str(report))
+
+    def test_few_uses_of_a_token_that_may_not_look_itself_up(self):
+        mine = rule("sys/policies/acl/ci-*", "create", "read", "update") + SEE
+        mine += rule("auth/userpass/users/*", "create", "update") + rule("auth/userpass/users", "list")
+        server = Fake({"mine": mine}, ["mine"])
+        ask_ = server.ask
+        server.ask = lambda method, path, body=None: (
+            (403, None) if path == "auth/token/lookup-self" else ask_(method, path, body)
+        )
+        found = kelvost.examine(server, True)["full_control"]
+        self.assertEqual(found["answer"], "not certain")
+        self.assertIn("has enough uses left", str(found["steps"][0]["conditions"]))
+
+    def test_more_uses_than_it_has(self):
+        server = Fake({"mine": rule("sys/policies/acl/mine", "update", "create", "read")}, ["mine"])
+        server.me["num_uses"] = 1
+        found = kelvost.examine(server, True)["full_control"]
+        self.assertIn("the steps need 2 uses, and it has 1 left", str(found["steps"][0]["conditions"]))
 
     def test_a_hidden_version_and_a_group_in_upper_case(self):
         text = rule("identity/group/name/Ops", "read", "update") + SEE_ENTITY
@@ -1414,6 +1433,74 @@ class Names(unittest.TestCase):
                     version=version, plugin=plugin,
                 )  # fmt: skip
                 self.assertEqual(kelvost.examine(server)["full_control"]["answer"], wanted, (path, version))
+
+    def test_a_wide_rule_hidden_by_one_with_a_slash(self):
+        """The server looks for both forms of an exact rule before it looks at a + or *."""
+        hides = rule("auth/token/create/", "update") + rule("auth/token/create-orphan/", "read")
+        for version, plugin, steps in ("2.2.2", "vault", 3), ("1.20.4", "vault", 2), ("2.7.4", "bao", 2):
+            server = Fake(
+                {"mine": rule("auth/token/+", "update", "sudo") + SEE, "base": hides, "admin": ADMIN},
+                ["mine", "base"], version=version, plugin=plugin,
+            )  # fmt: skip
+            found = kelvost.examine(server)["full_control"]
+            self.assertEqual((found["answer"], len(found["steps"])), ("yes", steps), version)
+
+    def test_a_policy_with_a_slash_that_it_cannot_read(self):
+        """The policy default may take a right away, by either form of the path."""
+        mine = rule("auth/token/create/r", "update", more='allowed_parameters = { "policies" = [] }')
+        mine += rule("auth/token/roles/r", "read") + rule("auth/token/roles", "list") + rule("sys/policies/acl", "list")
+        mine += "".join(rule("sys/policies/acl/" + name, "read") for name in ("mine", "maker", "admin"))
+        for end in "", "/":
+            hides = rule("auth/token/create" + end, "read") + rule("auth/token/create-orphan" + end, "read")
+            server = Fake(
+                {"mine": mine, "maker": rule("auth/token/*", "update", "sudo"), "default": hides, "admin": ADMIN},
+                ["mine", "default"], {"auth/token/roles/r": {"allowed_policies": ["maker"], "orphan": True}},
+                {"auth/token/roles": ["r"]},
+            )  # fmt: skip
+            self.assertEqual(kelvost.examine(server)["full_control"]["answer"], "not certain", end)
+
+    def test_rules_that_overlap(self):
+        for one, two, newer, older in (
+            ("auth/token/+", "auth/token/create/", True, False), ("a/b", "a/b/", True, False),
+            ("a/+/", "a/b", True, False), ("a/*", "a/b", True, True), ("a/b", "a/c", False, False),
+        ):  # fmt: skip
+            for either, wanted in (True, newer), (False, older):
+                with unittest.mock.patch.object(kelvost.Rights, "either_slash", either):
+                    self.assertEqual((kelvost.overlap(one, two), kelvost.overlap(two, one)), (wanted, wanted))
+
+    def test_rights_that_sound_like_more_than_they_are(self):
+        for text, wanted in (
+            (rule("sys/mounts", "create", "update"), ""), (rule("sys/raw/*", "read"), ""),
+            (rule("sys/storage/raft/snapshot-auto/config", "read"), ""),
+            (rule("+/+/+/+/+/sys/auth", "read"), ""), (rule("sys/raw/*", "read", "sudo"), "data of the whole server"),
+            (rule("sys/storage/raft/snapshot", "read"), "a copy of all data, encrypted"),
+            (rule("identity/oidc/token/a", "read"), "a signed token"),
+        ):
+            found = self.answer(text)
+            self.assertEqual(found["answer"], "not certain" if wanted else "no", text)
+            self.assertIn(wanted, str(found["reasons"]))
+
+    def test_what_it_says_if_it_cannot_see_names(self):
+        role = "auth/approle/role/"
+        for text, wanted in (
+            (rule("auth/token/create", "update", "sudo"), "create a token with the policy NAME (auth/token/create)"),
+            (rule(role + "+/role-id", "read"), "the role ID of an AppRole at auth/approle"),
+            (rule(role + "dev/secret-id", "update"), "(if it knows the role ID of dev), but not see its rights"),
+        ):
+            server = Fake({"mine": text}, ["mine"])
+            reasons = kelvost.examine(server)["full_control"]["reasons"]
+            self.assertIn(wanted, str(reasons))
+            self.assertNotIn("kelvost at", str(reasons))
+
+    def test_a_group_that_has_policies(self):
+        """The server replaces the whole list, so the step says what has to stay in it."""
+        path = "identity/group/id/g1"
+        group = {"name": "ops", "type": "internal", "policies": ["b"]}
+        found = self.answer(
+            rule(path, "read", "update") + SEE_ENTITY, {path: group, **ENTITY}, me={"entity_id": "e1"},
+            policies={"b": ""},
+        )  # fmt: skip
+        self.assertIn("to its policies (it has b, send that again)", found["steps"][0]["text"])
 
     def test_nobody_deletes_the_policy_default(self):
         server = Fake({"mine": rule("sys/policies/acl/default", "delete") + SEE, "default": ""}, ["mine", "default"])

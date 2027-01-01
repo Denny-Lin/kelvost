@@ -57,7 +57,7 @@ certificate, so it does not work with a server that asks for one.
 | Field | Content |
 |---|---|
 | `full_control.answer` | `yes`, `not certain` or `no` |
-| `full_control.root` | whether it is a root token. Then the list of steps is empty |
+| `full_control.root` | whether it is a root token. Then the list of steps is empty, or `null` if the token has no uses left |
 | `full_control.steps` | the steps, or `null` if it found none. Each has `text`, `needs`, `conditions` and `by`, the number of the step whose token does it, with 0 for the given token |
 | `full_control.reasons` | why it is not certain, if there are no steps |
 | `secrets` | the engines, with `keys` or `uses`, and the `rules` of the token there |

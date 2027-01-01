@@ -105,7 +105,10 @@ def execute(lab, steps, token, case):
             more = {"name": "taken"} if step["path"] == "identity/group" else {}
             do(step["path"], {"policies": [policy], "member_entity_ids": [entity], **more})
         elif kind == "join_group":
-            more = {"policies": [policy]} if step["sets"] else {}
+            more = {}
+            if step["sets"]:
+                old = lab.good("GET", step["path"])["data"]["policies"] or []
+                more = {"policies": [*old, policy]}
             do(step["path"], {"member_entity_ids": [entity], **more})
         elif kind == "write_user":
             data = {"password": "pw", step["parameter"]: [policy], **in_entry}
