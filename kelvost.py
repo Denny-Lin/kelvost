@@ -51,6 +51,7 @@ FILL = ("new", "kelvost")  # names for something that does not exist yet
 
 SPELLING = "the server compares the name with the rules before it changes it to lower case"
 SPACED = "the server compares the name, with a space beside it, with the rules before it removes the space"
+NOT_MERGED = "its entity was not merged into another one since the login"
 HIDDEN = "none of its policies has a limit that the server does not show"
 UNSEEN = "no policy that it cannot see takes these rights away"
 APPROVAL = "somebody else approves it"
@@ -506,7 +507,8 @@ def lex(text):
         elif found["mark"] is not None:
             yield "text", found["here"]
         elif found["number"] is not None:
-            yield "number", float(found["number"])
+            number = found["number"]
+            yield "number", float(number) if "." in number else short_number(number)
         elif found["word"] is not None:
             word = found["word"]
             yield ("number", word == "true") if word in ("true", "false") else ("word", word)
@@ -808,6 +810,11 @@ OLD_POLICIES = {
 }
 
 
+def not_zero(value):
+    """Whether a number or a time such as "0s" is a limit at all."""
+    return bool(value) and not re.fullmatch(r"(0+[a-z]*)+", str(value))
+
+
 def expired(when):
     """Whether a rule of OpenBao with this expiration no longer counts."""
     try:
@@ -858,9 +865,9 @@ def rights_of(text, entity=None):
                 table(block["allowed_parameters"]) if "allowed_parameters" in block else None,
                 table(block["denied_parameters"]) if "denied_parameters" in block else None,
                 block.get("required_parameters"),
-                bool(block.get("min_wrapping_ttl") or block.get("max_wrapping_ttl")),
+                not_zero(block.get("min_wrapping_ttl")) or not_zero(block.get("max_wrapping_ttl")),
                 extra,
-                bool(block.get("pagination_limit") or block.get("list_scan_response_keys_filter_path")),
+                bool(not_zero(block.get("pagination_limit")) or block.get("list_scan_response_keys_filter_path")),
                 repr(block["control_group"]) if block.get("control_group") else None,
             )
             path = path[1:] if path.startswith("/") else path
@@ -888,7 +895,7 @@ def rights_shown(data):
                     info.get("allowed_parameters"),
                     info.get("denied_parameters"),
                     info.get("required_parameters"),
-                    bool(info.get("min_wrapping_ttl") or info.get("max_wrapping_ttl")),
+                    not_zero(info.get("min_wrapping_ttl")) or not_zero(info.get("max_wrapping_ttl")),
                 ),
             )
     return rights
@@ -1641,9 +1648,27 @@ class Search:
             yield Way(choice, make, base, creates_more, default, avoid)
 
     def identity_ways(self, holder):
-        entity = self.me["entity"]
-        if not entity:
+        """The ways over its own entity. The server still shows the old ID if that was merged into another."""
+        if not self.me["entity"]:
             return
+        for way in self.entity_ways(holder, self.me["entity"]):
+            if self.me["entity_seen"] is False:
+                self.doubt("its entity was merged into another one, and it can change entities or groups")
+                return
+            if self.me["entity_seen"] is None:
+                if not self.maybe:
+                    self.waiting = True
+                    return
+
+                def make(*names, way=way):
+                    step = way.make(*names)
+                    step.conditions = (*step.conditions, NOT_MERGED)
+                    return step
+
+                way = way._replace(make=make)
+            yield way
+
+    def entity_ways(self, holder, entity):
         name = self.me["names"].get("identity.entity.name")
         for path, more in (
             (f"identity/entity/id/{entity}", {}),
@@ -2961,6 +2986,7 @@ def examine(server, spend=False):
     entity = known.get("entity_id") or ""
     facts = {
         "entity": entity,
+        "entity_seen": None,  # False if the server says that there is no such entity
         # Older servers keep the names of an entity's policies as they were sent, and find them anyway.
         "identity_policies": in_lower(known.get("identity_policies")),
         "names": {"identity.entity.id": entity} if entity else {},
@@ -3009,6 +3035,10 @@ def examine(server, spend=False):
     else:
         if entity:
             info = search.look(f"identity/entity/id/{entity}")
+            if info is not None:
+                facts["entity_seen"] = info is not False
+            if info is False:
+                del facts["names"]["identity.entity.id"]
             if info:
                 facts["names"]["identity.entity.name"] = info.get("name") or ""
                 for key, value in (info.get("metadata") or {}).items():

@@ -115,6 +115,10 @@ def answer(*args, **more):
     return ask(*args, **more)["full_control"]["answer"]
 
 
+ENTITY = {"identity/entity/id/e1": {"name": "x"}}
+SEE_ENTITY = rule("identity/entity/id/e1", "read")
+
+
 class Patterns(unittest.TestCase):
     def test_which_paths_a_rule_covers(self):
         for pattern, path, wanted in (
@@ -652,9 +656,9 @@ class Fifth(unittest.TestCase):
     def test_a_group_above(self):
         path = "identity/group/id/g1"
         for more, wanted in ({}, "yes"), ({"parent_group_ids": ["g0"]}, "not certain"):
-            reads = {path: {"name": "ops", "type": "internal", "policies": [], **more}}
+            reads = {path: {"name": "ops", "type": "internal", "policies": [], **more}, **ENTITY}
             server = Fake(
-                {"mine": rule(path, "read", "update") + SEE, "admin": ADMIN}, ["mine"], reads
+                {"mine": rule(path, "read", "update") + SEE_ENTITY + SEE, "admin": ADMIN}, ["mine"], reads
             )
             server.me["entity_id"] = "e1"
             self.assertEqual(kelvost.examine(server)["full_control"]["answer"], wanted)
@@ -667,8 +671,8 @@ class Fifth(unittest.TestCase):
             ("2.7.4", "bao", "Ops", "yes"),
         ):
             path = "identity/group/name/" + name
-            text = rule(path, "read", "update") + SEE
-            server = Fake({"mine": text, "admin": ADMIN}, ["mine"], version=version, plugin=plugin)
+            text = rule(path, "read", "update") + SEE_ENTITY + SEE
+            server = Fake({"mine": text, "admin": ADMIN}, ["mine"], ENTITY, version=version, plugin=plugin)
             server.me["entity_id"] = "e1"
             self.assertEqual(kelvost.examine(server)["full_control"]["answer"], wanted, (version, name))
 
@@ -1272,6 +1276,34 @@ class Names(unittest.TestCase):
             self.assertEqual(result["answer"], wanted)
         self.assertEqual(result["steps"], None)
 
+    def test_an_entity_that_was_merged(self):
+        """The server still shows the old ID then, but does not take it in a request."""
+        seen = rule("identity/entity/id/e1", "read")
+        for text in rule("identity/entity", "update"), rule("identity/group", "update"):
+            for more, reads, wanted in (
+                (seen, {"identity/entity/id/e1": {"name": "x"}}, "yes"),
+                (seen, {}, "not certain"),
+                ("", {}, "not certain"),
+            ):
+                found = self.answer(text + more, reads, me={"entity_id": "e1"})
+                self.assertEqual(found["answer"], wanted, text)
+            self.assertIn("merged", str(found["steps"]))
+
+    def test_a_limit_of_zero(self):
+        text = rule("auth/token/create/ops", "update") + rule("auth/token/roles/ops", "read") + SEE
+        path = "sys/policies/acl/ops"
+        for more, wanted in (
+            ('min_wrapping_ttl = "0s"', "yes"), ("max_wrapping_ttl = 0", "yes"), ("expiration = 4000000000", "not certain"),
+            ('min_wrapping_ttl = "10s"', "not certain"),
+        ):  # fmt: skip
+            server = Fake(
+                {"mine": text, "ops": rule(path, "update", more=more)}, ["mine"],
+                {"auth/token/roles/ops": {"allowed_policies": ["ops"]}},
+            )  # fmt: skip
+            self.assertEqual(kelvost.examine(server)["full_control"]["answer"], wanted, more)
+        self.assertIn("4000000000", str(kelvost.rights_of(rule("a", "read", more="expiration = 4000000000"))[0].rules["a"].extra))
+        self.assertEqual([kelvost.not_zero(one) for one in ("0", "0h0m", "1h0m", 5, None)], [False, False, True, True, False])
+
     def test_an_entry_twice(self):
         """Servers treat this in different ways, so it says that it does not understand the policy."""
         text = rule("auth/token/create/ops", "update") + rule("auth/token/roles/ops", "read") + SEE
@@ -1344,7 +1376,8 @@ class Names(unittest.TestCase):
         for version, wanted in ("2.1.1", "yes"), ("2.1.2", "not certain"):
             group = {"id": "g1", "name": "Admins", "type": "internal", "policies": ["ops-a"]}
             server = Fake(
-                {"mine": text + SEE, "ops-a": ""}, ["mine"], {"identity/group/name/Admins": group},
+                {"mine": text + SEE_ENTITY + SEE, "ops-a": ""}, ["mine"],
+                {"identity/group/name/Admins": group, **ENTITY},
                 version=version,
             )  # fmt: skip
             server.me["entity_id"] = "e1"

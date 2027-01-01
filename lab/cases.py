@@ -156,13 +156,14 @@ class Case:
 
     def __init__(self, name, about, text="", want="no", login=None, works=True, taken=False,
                  blind="not certain", policies=(), setup=None, options=(), fails=None,
-                 extra=(), indirect=False, bao=False, approle=None,
+                 extra=(), indirect=False, bao=False, approle=None, after=None,
                  **data):  # fmt: skip
         self.name, self.about, self.text, self.wanted = name, about, text, want
         self.login, self.works, self.taken, self.blind = login, works, taken, blind
         self.policies, self.setup, self.options = list(policies), setup, options
         self.fails, self.data, self.extra = fails, data, dict(extra)
         self.indirect = indirect
+        self.after = after  # what happens once the token is there
         self.bao, self.approle = bao, approle  # only for OpenBao, and the role to log in with
 
     def renames(self, facts):
@@ -216,6 +217,8 @@ class Case:
         if self.approle:  # a token from the login of an application
             data = lab.good("GET", f"auth/approle/role/{self.approle}/role-id")["data"]
             answer = lab.good("POST", "auth/approle/login", {"role_id": data["role_id"]})
+        if self.after:
+            self.after(lab)
         return answer["auth"]["client_token"]
 
 
@@ -344,6 +347,14 @@ def upper_policy(lab):
         "policy": rule("sys/policies/acl/from-entity", "read", "update"),
     })  # fmt: skip
     lab.good("POST", "identity/entity/name/carol", {"policies": ["From-Entity"]})
+
+
+def merged(lab):
+    """The entity of the token becomes a part of another one."""
+    old = lab.good("GET", "identity/entity/name/carol")["data"]["id"]
+    lab.good("POST", "identity/entity", {"name": "carol-new"})
+    new = lab.good("GET", "identity/entity/name/carol-new")["data"]["id"]
+    lab.good("POST", "identity/entity/merge", {"from_entity_ids": [old], "to_entity_id": new, "force": True})
 
 
 def tied_entity(lab):
@@ -901,6 +912,9 @@ ALL = [
          taken=lambda facts: facts["bao"] and facts["version"] < (2, 6)),
     Case("upper-entity", "an entity whose policy has its name in upper case", login="carol",
          text=SEE + rule("sys/policies/acl/from-entity", "read"), setup=upper_policy, want="yes", blind="same"),
+    Case("merged-entity", "its entity was merged into another one, so the ID that it sees is gone",
+         text=rule("identity/entity", "update") + rule("identity/group", "update") + SEE,
+         login="carol", after=merged, want="not certain", blind="same"),
     Case("new-user-slash", "it may write a user, by a rule with a slash at the end",
          text=rule("auth/userpass/users/new/", "create", "update") + rule("auth/userpass/users", "list")
          + SEE + SEE_MFA, blind="same"),

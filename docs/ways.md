@@ -15,8 +15,8 @@ policy. From the given token, `kelvost` follows these ways, also several in a ro
 | write a user, or set a new password for one, and log in | `create` or `update` below `auth/userpass/users` |
 | write an AppRole, or fetch the login of one, and log in | `create`, `update` or `read` below `auth/approle/role` |
 
-The rights are worked out like the server does it: which rule counts if several fit, and the limits on
-parameters. A policy with new content does not lift the rules of the other policies of a token: it has
+The rights are worked out like the server does it: which rule counts if several fit, and which parameters
+are allowed. If a limit names values, `kelvost` does not compare them all and says so as a condition. A policy with new content does not lift the rules of the other policies of a token: it has
 to name their paths again, and what they forbid stays forbidden. `kelvost` counts this as full control
 only if the token can then create another one without them. Otherwise the answer is `not certain`.
 
